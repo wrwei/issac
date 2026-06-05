@@ -71,6 +71,7 @@ The FMEA / FMECA / FMEDA container. Owns rows by reference (rows live in their o
 | `spreadsheetSnapshot` | Mixed | no | opaque editor-state blob (positions, widths, frozen panes, etc.) |
 | `approvalStatus` | enum `draft\|in_review\|approved\|released\|superseded` | no | **IEC 60812 §5.11 / ISO 26262 §6** state-machine state. Defaults to `draft`. Mutated only via `POST /:id/transition`. (Phase 9d-2, 2026-06-05) |
 | `approvalEvents` | `[{ transitionedAt, transitionedBy, fromState, toState, comment, snapshot }]` | no | Append-only audit trail of state transitions, with an immutable snapshot of the FMEA header at each transition. Mutated only via `POST /:id/transition`. |
+| `previousRevisionId` | ObjectId(FMEAModel)\|null | no | **Phase 9d-4** — set when this FMEA was created via `POST /:id/new-revision` from an older released FMEA; points back at the source. `null` on the original (first) revision. Forms a one-way linked list of revisions. |
 
 > **Read-only enforcement (Phase 9d-3, 2026-06-05):** when `approvalStatus` is `released` or `superseded`, **every write to the FMEA AND to its rows is rejected with HTTP 400** and a message of the form `"FMEA is in 'released' state and is read-only. Transition to 'superseded' to retire it and create a new revision."` The only mutation still allowed is `POST /:id/transition` itself (so `released → superseded` remains reachable). Reads (`GET /:id`, `/:id/bulk`, `/:id/history`, `/:id/approval-events`, row reads, trace reads) are always allowed.
 
@@ -90,6 +91,7 @@ The FMEA / FMECA / FMEDA container. Owns rows by reference (rows live in their o
 | 10 | DELETE | `/modelling/fmea/model/:id` | **Cascading delete:** drops every row in `fmearows`, pulls the id from any Project's `fmeaModels[]`, then deletes the header. Idempotent (returns `null` if already gone). |
 | 10a | POST | `/modelling/fmea/model/:id/transition` | Body `{ to, comment? }`. Transition the approval state machine. State machine: `draft → in_review → approved → released → superseded`; backward `in_review → draft` and `approved → in_review` allowed for revisions. `400` on illegal transition, `404` on missing FMEA. Appends an `approvalEvents[]` entry with snapshot. (Phase 9d-2, 2026-06-05) |
 | 10b | GET | `/modelling/fmea/model/:id/approval-events` | Returns the `approvalEvents[]` audit trail in chronological order. `404` on missing FMEA. |
+| 10c | POST | `/modelling/fmea/model/:id/new-revision` | **Fork mechanic.** Creates a new FMEA in `draft` state that copies the source's header (name, description, owner, collaborators, analysisKind, subjectElement, linkedSysmlModel, ratingScheme) and all rows (with fresh `elementId`s and an opening revision-history entry per row), sets the new doc's `previousRevisionId` to the source `_id`, transitions the source from `released → superseded` with a comment naming the new revision, and adds the new revision into any Project's `fmeaModels[]` that referenced the source. Requires source to be in `released` state — throws `400` otherwise. Returns the new FMEA document. (Phase 9d-4, 2026-06-05) |
 
 ### 2.3 Listing all of a user's FMEAs (mirror of Projects)
 
