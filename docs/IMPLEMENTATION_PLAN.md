@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build a standalone Python/FastAPI agent service ("Isaac") on LangGraph, develop and test entirely against a vendored mock of Principia, and expose `POST /ai/chat`. **v1 scope = 6 tools:** `create_project`, `get_project`, `create_metamodel` (table-driven, `specs.py`) + `list_projects` (2-call helper, `project_tools.py`) + `run_eol_sysml`, `run_eol_gsn` (`eol_tools.py`). ⛔ **EMF/Ecore tools (metamodel CRUD, EMF instances, codegen) are DEFERRED** — subject to change; see `docs/api/_deferred/EMF_API.md`. `list_generated_services` dropped.
+**Goal:** Build a standalone Python/FastAPI agent service ("Isaac") on LangGraph, develop and test entirely against a vendored mock of Principia, and expose `POST /ai/chat`. **v1 scope = 5 tools:** `create_project`, `get_project` (table-driven, `specs.py`) + `list_projects` (2-call helper, `project_tools.py`) + `run_eol_sysml`, `run_eol_gsn` (`eol_tools.py`). EMF/Ecore tools, `create_metamodel`, and `list_generated_services` are excluded from v1.
 
 **Architecture:** FastAPI app → `POST /ai/chat` → a LangGraph two-node agent loop (agent ⇄ tools) compiled with a MongoDB checkpointer. Tools call Principia **only** over HTTP via a `PrincipiaClient` that forwards the user's JWT. A bundled `mock-principia/` FastAPI app implements the outbound contract so the repo builds/tests with no Principia, MongoDB, or Java dependency.
 
@@ -12,7 +12,7 @@
 
 **Spec:** [`docs/DESIGN_SPEC.md`](DESIGN_SPEC.md) (in this repo). **API contract:** [`docs/API_REFERENCE.md`](API_REFERENCE.md) — the audited, authoritative v1 outbound contract (build the tools and the mock against it). Wider-platform references: [`docs/api/`](api/).
 
-**CONTRACT NOTE (read before Task 4):** For v1, [`docs/API_REFERENCE.md`](API_REFERENCE.md) is the contract — it fully specifies the 6 v1 endpoints, so Tasks 1–10 can proceed immediately against it + the bundled mock. A *formal* OpenAPI bundle (`contract/inbound-ai-chat.openapi.yaml`, `outbound-principia.openapi.yaml`, `CONTRACT.md`) is a Principia-team deliverable; when delivered, drop it into `contract/` and reconcile any drift with `API_REFERENCE.md`. It is **not** a blocker for starting.
+**CONTRACT NOTE (read before Task 4):** For v1, [`docs/API_REFERENCE.md`](API_REFERENCE.md) is the contract — it fully specifies the 5 v1 endpoints, so Tasks 1–10 can proceed immediately against it + the bundled mock. A *formal* OpenAPI bundle (`contract/inbound-ai-chat.openapi.yaml`, `outbound-principia.openapi.yaml`, `CONTRACT.md`) is a Principia-team deliverable; when delivered, drop it into `contract/` and reconcile any drift with `API_REFERENCE.md`. It is **not** a blocker for starting.
 
 > All paths below are relative to the `issac` repo root. All commands run from there.
 
@@ -110,11 +110,6 @@ class Settings(BaseSettings):
     port: int = 8083
     contract_version: str = "1.0.0"
     recursion_limit: int = 10
-    # Instance-CRUD "door": configurable so it can re-point at a future stable Node
-    # endpoint without code changes. Default = the generated dynamic-route pattern.
-    # Placeholders: {ePackageId}, {eClassName} (lowercased by the tool), {id} (omitted for create/list).
-    instance_route_template: str = "/api/epackage/{ePackageId}/{eClassName}/{id}"
-    instance_crud_enabled: bool = False  # EMF deferred in v1 — keep OFF until the Ecore backend stabilizes
 
 settings = Settings()
 ```
@@ -216,7 +211,6 @@ class ChatRequest(BaseModel):
     mode: str = "default"
     conversationHistory: list[dict[str, Any]] = Field(default_factory=list)
     currentProjectId: str | None = None
-    currentEPackageId: str | None = None
     currentDsmId: str | None = None
     currentSysmlModelId: str | None = None
     currentGsnModelId: str | None = None
@@ -321,13 +315,13 @@ git add app/tools && git commit -m "feat: PrincipiaClient with JWT passthrough a
 
 ## Task 4: Tool factory + the v1 tool table
 
-> ⛔ **EMF is deferred.** The Ecore metamodel / EMF-instance / codegen tools are **out of v1 scope** (the backend is subject to change) — do NOT add them to `specs.py`. Their audited detail is preserved in `issac/docs/api/_deferred/EMF_API.md` for later.
->
 > Requires the frozen `contract/` copied in. Tools are **table-driven** (DRY): one `ToolSpec` per tool, one factory that turns a spec into a LangChain `@tool`. The JWT/client is bound per-request (Task 7), not baked into the spec.
 
 **Files:** `app/tools/specs.py`, `app/tools/factory.py`, `app/tools/project_tools.py`, `tests/unit/test_tools.py`
 
-- [ ] **Step 1: Write `app/tools/specs.py`** — the v1 **table-driven REST tools** (3): `create_project`, `get_project`, `create_metamodel`. (`list_projects` needs two calls + merge, so it lives in `project_tools.py` as a hand-written tool — Step 5 below; the 2 EOL tools are in `eol_tools.py`.) Each `ToolSpec` carries: `name`, `description`, `args_schema` (pydantic), `method`, a `path_template` with `{param}` placeholders, and which args are path-params vs body. The agent injects `userId` into path params from per-request state (Task 7/9), not from the LLM.
+- [ ] **Step 1: Write `app/tools/specs.py`** — the v1 **table-driven REST tools** (2): `create_project`, `get_project`. (`list_projects` needs two calls + merge, so it lives in `project_tools.py` as a hand-written tool — Step 5 below; the 2 EOL tools are in `eol_tools.py`.) Each `ToolSpec` carries: `name`, `description`, `args_schema` (pydantic), `method`, a `path_template` with `{param}` placeholders, and which args are path-params vs body. The agent injects `userId` into path params from per-request state (Task 7/9), not from the LLM.
+
+> Use the verbatim legacy tool names + descriptions + arg descriptions from [`API_REFERENCE.md` §5](API_REFERENCE.md#5-legacy-tool-descriptions-verbatim-for-parity). The placeholder strings below are for shape only.
 
 ```python
 from pydantic import BaseModel, Field
@@ -344,25 +338,20 @@ class ToolSpec:
 
 class CreateProjectArgs(BaseModel):
     userId: str = Field(description="Owner user id (injected from request context)")
-    name: str = Field(description="Project name")
-    description: str | None = Field(default=None)
+    name: str = Field(description="The name of the project to create")
+    description: str | None = Field(default=None, description="Optional description of the project")
 
 class GetProjectArgs(BaseModel):
-    id: str = Field(description="Project id")
-
-class CreateMetamodelArgs(BaseModel):
-    projectId: str = Field(description="Project id to attach the metamodel to")
-    name: str
-    type: int = Field(description="0=Ecore, 1=SysML v2, 2=UML 2.0")
-    description: str | None = None
+    projectId: str | None = Field(default=None, description="The MongoDB ID of the project")
+    projectName: str | None = Field(default=None, description="The name of the project (alternative to projectId)")
 
 TOOL_SPECS = [
-    ToolSpec("create_project", "Create a project owned by the user.", "POST",
-             "/user/project/add/{userId}", ["userId"], CreateProjectArgs),
-    ToolSpec("get_project", "Get a project by id.", "GET",
-             "/user/project/get/{id}", ["id"], GetProjectArgs),
-    ToolSpec("create_metamodel", "Create a metamodel and attach it to a project.", "POST",
-             "/user/project/metamodel/add/{projectId}", ["projectId"], CreateMetamodelArgs),
+    ToolSpec("create_project",
+             "Creates a new project with the given name and optional description. Returns the created project with its ID.",
+             "POST", "/user/project/add/{userId}", ["userId"], CreateProjectArgs),
+    ToolSpec("get_project",
+             "Gets detailed information about a specific project by its ID or name.",
+             "GET", "/user/project/get/{projectId}", ["projectId"], GetProjectArgs),
 ]
 ```
 
@@ -390,7 +379,7 @@ async def test_create_project_hits_templated_path():
 def test_all_specs_have_unique_names_and_models():
     names = [s.name for s in TOOL_SPECS]
     assert len(names) == len(set(names))
-    assert len(names) >= 3  # v1 table-driven REST tools (EMF deferred; list_projects + EOL are separate)
+    assert len(names) == 2  # v1 table-driven REST tools (list_projects + 2 EOL are separate)
 ```
 
 - [ ] **Step 5 (this task): Write `app/tools/project_tools.py`** — `list_projects` as a hand-written tool that calls BOTH `GET /user/project/getByOwner/{userId}` and `GET /user/project/getByCollaborator/{userId}`, merges and de-dupes by `_id`. (`userId` injected from request context.)
@@ -427,7 +416,7 @@ def make_rest_tool(spec: ToolSpec, client: PrincipiaClient):
 
 ```bash
 git add app/tools/specs.py app/tools/factory.py tests/unit/test_tools.py
-git commit -m "feat: table-driven REST tool factory + 27-tool specs"
+git commit -m "feat: table-driven REST tool factory + v1 tool specs"
 ```
 
 ---
@@ -493,118 +482,6 @@ def make_eol_tools(client: PrincipiaClient):
 git add app/tools/eol_tools.py tests/unit/test_eol_tools.py
 git commit -m "feat: run_eol_sysml/run_eol_gsn tools targeting /ai/eol"
 ```
-
----
-
-## Task 5a: Instance-CRUD tools via a configurable route template (the "door") — ⛔ DEFERRED (EMF)
-
-> **DEFERRED — do NOT implement in v1.** Instance CRUD is part of the EMF/Ecore surface, which is excluded from v1 (subject to change). This task is retained as the blueprint for when EMF is re-activated: build the 5 tools against a **config-driven URL template** (`settings.instance_route_template`) so a future stable backend endpoint can be swapped in via one env var. The `{eClassName}` placeholder is lowercased; `{id}` is dropped for create/list. **Skip this task for v1**; `instance_crud_enabled` defaults can be left off until EMF returns.
-
-**Files:** `app/tools/instance_tools.py`, `tests/unit/test_instance_tools.py`
-
-- [ ] **Step 1: Write the failing test**
-
-```python
-# tests/unit/test_instance_tools.py
-import httpx, respx, pytest
-from app.tools.instance_tools import make_instance_tools
-from app.tools.http import PrincipiaClient
-
-@pytest.mark.asyncio
-@respx.mock
-async def test_create_instance_uses_template_and_lowercases_classname():
-    respx.post("http://node/api/epackage/PKG1/sensor/").mock(
-        return_value=httpx.Response(200, json={"ActionType": "OK", "data": {"id": "i1"}}))
-    client = PrincipiaClient("http://node", "Bearer t")
-    tools = {t.name: t for t in make_instance_tools(client)}
-    out = await tools["create_instance"].ainvoke(
-        {"ePackageId": "PKG1", "eClassName": "Sensor", "data": {"name": "S1"}})
-    assert out["data"]["id"] == "i1"
-
-@pytest.mark.asyncio
-@respx.mock
-async def test_get_instance_fills_id():
-    respx.get("http://node/api/epackage/PKG1/sensor/i1").mock(
-        return_value=httpx.Response(200, json={"ActionType": "OK", "data": {"id": "i1"}}))
-    client = PrincipiaClient("http://node", "Bearer t")
-    tools = {t.name: t for t in make_instance_tools(client)}
-    out = await tools["get_instance"].ainvoke(
-        {"ePackageId": "PKG1", "eClassName": "Sensor", "instanceId": "i1"})
-    assert out["data"]["id"] == "i1"
-```
-
-- [ ] **Step 2: Run to verify it fails** → FAIL (module missing).
-
-- [ ] **Step 3: Write `app/tools/instance_tools.py`**
-
-```python
-from typing import Any
-from pydantic import BaseModel, Field
-from langchain_core.tools import StructuredTool
-from app.tools.http import PrincipiaClient
-from app.config import settings
-
-def _build_path(e_package_id: str, e_class_name: str, instance_id: str | None) -> str:
-    path = settings.instance_route_template
-    path = path.replace("{ePackageId}", e_package_id)
-    path = path.replace("{eClassName}", e_class_name.lower())
-    if "{id}" in path:
-        path = path.replace("{id}", instance_id or "")
-    return path.rstrip("/") + ("/" if instance_id is None else "")
-
-class CreateInstanceArgs(BaseModel):
-    ePackageId: str; eClassName: str
-    data: dict[str, Any] = Field(description="Attribute values for the new instance")
-
-class ListInstancesArgs(BaseModel):
-    ePackageId: str; eClassName: str
-    filters: dict[str, Any] | None = Field(default=None, description="Optional query filters")
-
-class GetInstanceArgs(BaseModel):
-    ePackageId: str; eClassName: str; instanceId: str
-
-class UpdateInstanceArgs(BaseModel):
-    ePackageId: str; eClassName: str; instanceId: str
-    data: dict[str, Any]
-
-class DeleteInstanceArgs(BaseModel):
-    ePackageId: str; eClassName: str; instanceId: str
-
-def make_instance_tools(client: PrincipiaClient):
-    async def _create(ePackageId, eClassName, data):
-        return await client.post(_build_path(ePackageId, eClassName, None), data)
-    async def _list(ePackageId, eClassName, filters=None):
-        return await client.get(_build_path(ePackageId, eClassName, None), params=filters)
-    async def _get(ePackageId, eClassName, instanceId):
-        return await client.get(_build_path(ePackageId, eClassName, instanceId))
-    async def _update(ePackageId, eClassName, instanceId, data):
-        return await client.put(_build_path(ePackageId, eClassName, instanceId), data)
-    async def _delete(ePackageId, eClassName, instanceId):
-        return await client.delete(_build_path(ePackageId, eClassName, instanceId))
-    return [
-        StructuredTool.from_function(coroutine=_create, name="create_instance",
-            description="Create an instance of a generated EClass.", args_schema=CreateInstanceArgs),
-        StructuredTool.from_function(coroutine=_list, name="list_instances",
-            description="List instances of a generated EClass.", args_schema=ListInstancesArgs),
-        StructuredTool.from_function(coroutine=_get, name="get_instance",
-            description="Get one instance of a generated EClass by id.", args_schema=GetInstanceArgs),
-        StructuredTool.from_function(coroutine=_update, name="update_instance",
-            description="Update an instance of a generated EClass.", args_schema=UpdateInstanceArgs),
-        StructuredTool.from_function(coroutine=_delete, name="delete_instance",
-            description="Delete an instance of a generated EClass.", args_schema=DeleteInstanceArgs),
-    ]
-```
-
-- [ ] **Step 4: Run to verify it passes** → PASS.
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add app/tools/instance_tools.py tests/unit/test_instance_tools.py
-git commit -m "feat: configurable instance-CRUD tools (route template door)"
-```
-
-> The registry (Task 7) includes these only when `settings.instance_crud_enabled` is true. The mock (Task 10) implements the same default template so integration tests pass without a real backend.
 
 ---
 
@@ -692,11 +569,11 @@ from app.tools.http import PrincipiaClient
 def test_registry_includes_v1_tools():
     tools = get_tools(PrincipiaClient("http://node", "Bearer t"))
     names = {t.name for t in tools}
-    assert "create_project" in names and "create_metamodel" in names
+    assert "create_project" in names and "get_project" in names
     assert "list_projects" in names
     assert "run_eol_sysml" in names and "run_eol_gsn" in names
-    assert "create_instance" not in names  # EMF deferred (instance_crud_enabled=False)
-    assert len(tools) >= 6  # 3 table-driven REST + list_projects + 2 EOL
+    assert "create_metamodel" not in names  # not in v1
+    assert len(tools) == 5  # 2 table-driven REST + list_projects + 2 EOL
 ```
 
 - [ ] **Step 2: Run to verify it fails** → FAIL.
@@ -709,16 +586,12 @@ from app.tools.factory import make_rest_tool
 from app.tools.project_tools import make_list_projects_tool
 from app.tools.eol_tools import make_eol_tools
 from app.tools.http import PrincipiaClient
-from app.config import settings
 
 def get_tools(client: PrincipiaClient):
-    tools = [make_rest_tool(spec, client) for spec in TOOL_SPECS]   # create_project, get_project, create_metamodel
-    tools.append(make_list_projects_tool(client))                  # 2-call merge tool
+    tools = [make_rest_tool(spec, client) for spec in TOOL_SPECS]   # create_project, get_project
+    tools.append(make_list_projects_tool(client))                   # 2-call merge tool
     sysml, gsn = make_eol_tools(client)
     tools.extend([sysml, gsn])
-    if settings.instance_crud_enabled:                             # EMF deferred → OFF in v1
-        from app.tools.instance_tools import make_instance_tools
-        tools.extend(make_instance_tools(client))
     return tools
 ```
 
@@ -898,9 +771,11 @@ def get_checkpointer():         # set by app lifespan; patched in tests
     return router.state_checkpointer
 
 def _context_info(req: ChatRequest) -> str:
+    # See API_REFERENCE.md §6 for the verbatim format incl. the **IMPORTANT** lines
+    # for sysmlModelId/gsnModelId. Replace the placeholder body below with that format
+    # so the LLM behaviour matches legacy Isaac.
     lines = [f"User ID: {req.userId}"]
     for label, val in [("Current Project ID", req.currentProjectId),
-                       ("Current EPackage ID", req.currentEPackageId),
                        ("Current SysML v2 Model ID", req.currentSysmlModelId),
                        ("Current GSN Model ID", req.currentGsnModelId)]:
         if val: lines.append(f"{label}: {val}")
@@ -971,7 +846,7 @@ git commit -m "feat: /ai/chat endpoint wiring graph, prompts, tools, checkpointe
 
 **Files:** `mock-principia/main.py`, `mock-principia/fixtures/data.py`, `tests/integration/test_against_mock.py`
 
-- [ ] **Step 1: Write `mock-principia/main.py`** — a FastAPI app implementing the **v1** contract paths with deterministic canned responses: `POST /user/project/add/{userId}` → `{"ActionType":"OK","data":{"_id":"p-mock","name":<body.name>}}`; `GET /user/project/get/{id}`; `GET /user/project/getByOwner/{userId}` + `getByCollaborator/{userId}`; `POST /user/project/metamodel/add/{id}`; `POST /ai/eol` → `{"output":"mock-eol-output"}`. Echo request id/name back so assertions are meaningful. (EMF/instance routes are NOT mocked in v1 — deferred.)
+- [ ] **Step 1: Write `mock-principia/main.py`** — a FastAPI app implementing the **v1** contract paths with deterministic canned responses: `POST /user/project/add/{userId}` → `{"ActionType":"OK","data":{"_id":"p-mock","name":<body.name>}}`; `GET /user/project/get/{id}`; `GET /user/project/getByOwner/{userId}` + `getByCollaborator/{userId}`; `POST /ai/eol` → `{"output":"mock-eol-output"}`. Echo request id/name back so assertions are meaningful. (`create_metamodel` and all EMF/instance routes are not part of v1 and need not be mocked.)
 
 - [ ] **Step 2: Write the integration test** that runs the mock as the `node_api_url` target and exercises a real tool through `PrincipiaClient` (no LLM needed):
 
@@ -1045,7 +920,7 @@ git commit -m "build: Dockerfile, start scripts, README for issac"
 
 - [ ] **Step 1: Write `docs/HANDOVER.md`** — architecture diagram, local setup, the full v1 6-tool catalogue (table from [`API_REFERENCE.md` §6](API_REFERENCE.md#6-legacy-tool-descriptions-verbatim-for-parity)), how the mock works, where the boundary is. (The design spec already lives at [`docs/DESIGN_SPEC.md`](DESIGN_SPEC.md) — link to it; do not duplicate.)
 
-- [ ] **Step 2: Write `docs/ACCEPTANCE.md`** — the acceptance checklist from spec §9 (all 6 v1 tools callable: `create_project`, `list_projects`, `get_project`, `create_metamodel`, `run_eol_sysml`, `run_eol_gsn`; EMF tools deferred & `list_generated_services` dropped; mode-aware prompts, EOL via `/ai/eol`, JWT never logged, threadId persistence, CI green against mock).
+- [ ] **Step 2: Write `docs/ACCEPTANCE.md`** — the acceptance checklist from spec §9 (all 5 v1 tools callable: `create_project`, `list_projects`, `get_project`, `run_eol_sysml`, `run_eol_gsn`; EMF tools, `create_metamodel`, and `list_generated_services` are excluded; mode-aware prompts, EOL via `/ai/eol`, JWT never logged, threadId persistence, CI green against mock).
 
 - [ ] **Step 3: Write `docs/porting-notes.md`** — table mapping each Isaac tool → contract endpoint → behaviour notes (esp. fan-out tools like `update_eclass`).
 

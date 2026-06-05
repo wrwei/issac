@@ -15,10 +15,8 @@ Node/Express backend:
 - `AIService.js` implements its own agentic loop (call model → if `tool_calls`, execute,
   append results, repeat; `MAX_TOOL_ITERATIONS = 5`).
 - Model provider is **DeepSeek** (`deepseek-chat`) via an OpenAI-compatible client.
-- **27 tools** in OpenAI function-calling format (25 REST/service tools + 2 EOL query tools), executed in a `switch` in `executeTool()`. (Scope notes: `list_generated_services` is **dropped**; and the **EMF/Ecore tools — Ecore metamodel CRUD, EMF instance CRUD, and codegen (20 tools) — are DEFERRED** because that backend is subject to change. **v1 active scope = 6 tools**: `create_project`, `list_projects`, `get_project`, `create_metamodel`, `run_eol_sysml`, `run_eol_gsn`.)
-- Tools call the **service layer directly** in-process (`ProjectService`, `EPackageService`,
-  `EClassService`, `EAttributeService`, `EReferenceService`, `CodeGenerationService`, …), except
-  the two EOL tools (`run_eol_sysml`, `run_eol_gsn`) which HTTP-call the Java Epsilon service.
+- **27 tools** in OpenAI function-calling format (25 REST/service tools + 2 EOL query tools) in legacy Isaac, executed in a `switch` in `executeTool()`. **v1 narrows the active scope to 5 tools**: `create_project`, `list_projects`, `get_project`, `run_eol_sysml`, `run_eol_gsn`. Everything else (EMF/Ecore metamodel CRUD, EMF instance CRUD, code generation, `create_metamodel`, `list_generated_services`) is **excluded from v1** — the backend surface is unstable and the legacy LLM-facing capability hints around those tools are not worth carrying.
+- Tools in legacy Isaac call the **service layer directly** in-process (`ProjectService`, etc.), except the two EOL tools which HTTP-call the Java Epsilon service.
 - Mode-aware system prompts in `server/core/services/ai/prompts/`
   (`default`, `domainModel`, `requirement`, `stateMachine`, `gsn`) plus `eolReference.js`.
 - Conversation is **stateless**: the frontend stores history in `localStorage` and replays it
@@ -45,7 +43,7 @@ principle — there is a proven layout to follow. (It is currently the *only* se
 
 | # | Decision | Choice |
 |---|----------|--------|
-| 1 | v1 capability scope | **Projects + metamodel-create + EOL.** EMF (Ecore metamodel, EMF instances, codegen) **DEFERRED** (subject to change); `list_generated_services` dropped. v1 = **6 tools** (4 non-EOL + 2 EOL) |
+| 1 | v1 capability scope | **Projects (3) + EOL (2).** v1 = **5 tools**: `create_project`, `list_projects`, `get_project`, `run_eol_sysml`, `run_eol_gsn`. EMF/Ecore (metamodel, instances, codegen), `create_metamodel`, and `list_generated_services` are **excluded** — backend unstable / not worth the LLM-surface footprint |
 | 2 | Agent framework | **LangGraph** (graph-based, checkpointed, native streaming-ready) |
 | 3 | Auth model | **JWT passthrough** — agent forwards the user's token; no new identity |
 | 4 | Frontend route | **Proxy through Node** — frontend still calls `/ai/chat`; Node forwards |
@@ -138,12 +136,9 @@ app/
 │   └── prompts/             # default / domain_model / requirement / state_machine / gsn (ported)
 ├── tools/
 │   ├── registry.py          # assembles tool list (+ mode-specific context)
-│   ├── project_tools.py     # create/list/get project, create_metamodel   [v1]
+│   ├── project_tools.py     # create/list/get project   [v1]
 │   ├── eol_tools.py         # run_eol_sysml, run_eol_gsn → Node POST /ai/eol [v1]
-│   ├── http.py              # PrincipiaClient: httpx wrapper; injects forwarded JWT
-│   ├── ecore_tools.py       # DEFERRED (EMF) — epackage/eclass/eattribute/ereference CRUD
-│   ├── instance_tools.py    # DEFERRED (EMF) — create/get/list/update/delete instance
-│   └── codegen_tools.py     # DEFERRED (EMF) — generate_code, check_generated_code
+│   └── http.py              # PrincipiaClient: httpx wrapper; injects forwarded JWT
 └── models/schemas.py        # pydantic: ChatRequest, ChatResponse, ToolResult
 ```
 
@@ -158,14 +153,16 @@ Standard two-node agent loop:
 
 ### 5.2 Tool layer (heart of Approach C)
 Every tool is a `@tool`-decorated function that reaches Principia **only** via `PrincipiaClient`
-(httpx). Examples: `create_eclass` → `POST {NODE_API_URL}/eclass`; `run_eol_sysml` →
+(httpx). Examples: `create_project` → `POST {NODE_API_URL}/user/project/add/{userId}`; `run_eol_sysml` →
 `POST {NODE_API_URL}/ai/eol`. No tool touches Mongo or Java directly. The JWT is read from
 per-request state/`config` and injected into headers — never an LLM-visible tool argument.
 
 ### 5.3 Prompts & context
-Ported verbatim from `server/core/services/ai/prompts/` (5 modes) plus `eolReference.js`.
-Same mode-aware selection and context injection
-(`currentProjectId`/`currentEPackageId`/`currentSysmlModelId`/`currentGsnModelId`/`mode`),
+Ported from `server/core/services/ai/prompts/` (5 modes) plus `eolReference.js`, with the
+EMF/Ecore-only paragraphs removed to match v1's leaner tool scope (the legacy "Direct tools —
+create/list/manage EPackages, EClasses, attributes, references, code generation" lines are
+stripped). The pre-extracted bodies live in [`issac/docs/prompts/`](prompts/). Same mode-aware
+selection and context injection (`currentProjectId`/`currentSysmlModelId`/`currentGsnModelId`/`mode`),
 including the "always pass sysmlModelId/gsnModelId to the EOL tool" guidance.
 
 ---
@@ -177,16 +174,15 @@ mirrored in both repos.
 
 ### 6.1 Inbound contract (`/ai/chat`)
 - **Request:** `{ message, conversationHistory?, threadId, userId, mode, currentProjectId?,
-  currentEPackageId?, currentDsmId?, currentSysmlModelId?, currentGsnModelId? }`
+  currentDsmId?, currentSysmlModelId?, currentGsnModelId? }`
   (adds `threadId` vs today, for the checkpointer).
 - **Response:** `{ message, threadId, toolResults[], usage }`.
 
 ### 6.2 Outbound contract (Principia REST)
-The curated set of endpoints the **6 v1 tools** call: project routes (`/user/project/...`),
-the metamodel-create route (`/user/project/metamodel/add/:id`), and `POST /ai/eol`. Each
-documented with method, path, request schema, response schema, and the JWT header requirement.
-The **EMF/Ecore routes (metamodel CRUD, EMF instances, codegen) are DEFERRED** and excluded
-from the v1 contract — their audited detail lives in `issac/docs/api/_deferred/EMF_API.md`.
+The curated set of endpoints the **5 v1 tools** call: project routes (`/user/project/...`) and
+`POST /ai/eol`. Each documented with method, path, request schema, response schema, and the
+JWT header requirement. EMF/Ecore routes (metamodel CRUD, EMF instances, codegen) and the
+`create_metamodel` route are **excluded from v1** and are not part of the contract.
 
 ### 6.3 Mock Principia backend
 A small FastAPI app shipped **inside `issac`** (`mock-principia/`) implementing the outbound
@@ -209,7 +205,7 @@ the mock → test, with zero Principia dependencies).
 issac/                              (github.com/wrwei/issac)
 ├── app/                            # the agent service (Section 5)
 ├── mock-principia/                 # standalone FastAPI stub of the outbound contract
-│   ├── main.py                     # canned Ecore/project/codegen/eol responses
+│   ├── main.py                     # canned project + eol responses
 │   └── fixtures/
 ├── contract/                       # FROZEN boundary (source of truth, mirrored in Principia)
 │   ├── inbound-ai-chat.openapi.yaml
@@ -220,9 +216,9 @@ issac/                              (github.com/wrwei/issac)
 │   ├── integration/                # full /ai/chat runs against mock-principia
 │   └── fixtures/
 ├── docs/
-│   ├── HANDOVER.md                 # build/run/test; architecture; 27-tool catalogue
+│   ├── HANDOVER.md                 # build/run/test; architecture; 5-tool catalogue
 │   ├── ACCEPTANCE.md               # definition of done + acceptance criteria per tool
-│   └── porting-notes.md           # each Isaac tool → endpoint + behaviour mapping
+│   └── porting-notes.md           # each v1 tool → endpoint + behaviour mapping
 ├── requirements.txt  Dockerfile  start.sh  start.bat
 ├── .github/workflows/ci.yml        # lint + unit + integration (against mock) on every PR
 └── README.md
@@ -230,10 +226,9 @@ issac/                              (github.com/wrwei/issac)
 
 ### 7.1 Handover package (for independent work)
 - `docs/HANDOVER.md` — architecture, local setup (`start mock` → `start agent` → curl
-  `/ai/chat`), and the full **27-tool catalogue** (name, description, args schema, target
-  endpoint), lifted from `AIService.js`.
+  `/ai/chat`), and the v1 **5-tool catalogue** (name, description, args schema, target endpoint).
 - `contract/` — frozen OpenAPI + `CONTRACT.md`; the colleagues' single source of truth.
-- Ported `prompts/` (5 modes) + `eolReference.js` content.
+- Ported `prompts/` (5 modes) + `eolReference.js` content (EMF-only paragraphs stripped).
 - `docs/ACCEPTANCE.md` — acceptance criteria (see §9).
 
 ### 7.2 Division of labour
@@ -271,8 +266,8 @@ issac/                              (github.com/wrwei/issac)
 | Contract | Principia | real Node routes conform to the OpenAPI the mock implements |
 | E2E (smoke) | Principia | one scripted chat through real Node → real agent → real Java/Mongo before release |
 
-**Acceptance criteria (parity with Isaac):**
-- All 6 v1 tools (`create_project`, `list_projects`, `get_project`, `create_metamodel`, `run_eol_sysml`, `run_eol_gsn`) callable and behaviourally equivalent to current Isaac. (EMF tools deferred; `list_generated_services` dropped.)
+**Acceptance criteria:**
+- All 5 v1 tools (`create_project`, `list_projects`, `get_project`, `run_eol_sysml`, `run_eol_gsn`) callable and behaviourally equivalent to the legacy in-process Isaac for the same subset.
 - Mode-aware prompts select correctly for `default`/`domain-model`/`requirement`/
   `state-machine`/`gsn`.
 - EOL runs via `POST /ai/eol` (agent holds no Java token).
@@ -299,9 +294,7 @@ issac/                              (github.com/wrwei/issac)
 - Provider-agnostic model config — stays on DeepSeek; swap is a later config change.
 - Autonomous/background agent runs (no user JWT to borrow) — not needed for chat.
 - Git submodule/subtree integration — explicitly rejected in favour of copy-at-release.
-- New agent capabilities beyond current Isaac parity.
-- **EMF / Ecore tools (20) — DEFERRED.** Ecore metamodel CRUD, EMF instance CRUD, and codegen are excluded from v1 because that backend is subject to change. Re-activate from `issac/docs/api/_deferred/EMF_API.md` once it stabilizes (re-verify against the running backend first). The configurable instance-route template door still applies when they return.
-- `list_generated_services` — dropped outright (no endpoint).
+- **EMF / Ecore tools (Ecore metamodel CRUD, EMF instance CRUD, code generation), `create_metamodel`, and `list_generated_services`** — excluded from v1. The Ecore backend surface is unstable and the LLM-facing capability hints around those tools are not worth carrying. If/when the EMF backend stabilizes, re-audit and add tools then.
 
 ---
 
@@ -312,10 +305,8 @@ issac/                              (github.com/wrwei/issac)
   handle two Python services.
 - **Checkpointer store:** confirm the agent reuses the existing MongoDB instance (`MONGODB_URI`)
   vs a dedicated DB/collection for LangGraph checkpoints.
-- **Contract completeness:** verify every one of the 6 v1 tools maps cleanly to an existing Node
+- **Contract completeness:** verify every one of the 5 v1 tools maps cleanly to an existing Node
   route; any gap becomes a small new Node endpoint (kept on the Principia side).
-- **EMF re-activation trigger:** define when the Ecore backend is considered "stable" enough to
-  promote the deferred EMF tools back into scope.
 - **History vs threadId:** during migration, reconcile the frontend's existing `localStorage`
   history with the new server-side `threadId` model (e.g. seed a thread from replayed history).
 ```

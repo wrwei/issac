@@ -2,15 +2,15 @@
 
 **What this repo is:** `issac` is a standalone Python/FastAPI **AI agent microservice** (LangGraph + DeepSeek) for the Principia platform. It exposes `POST /ai/chat`, runs an agentic tool loop, and reaches Principia **only** over HTTP (forwarding the user's JWT). It is developed and tested entirely against a bundled mock — **no Principia, MongoDB, or Java needed to build or test it.**
 
-**v1 scope = 6 tools:** `create_project`, `list_projects`, `get_project`, `create_metamodel`, `run_eol_sysml`, `run_eol_gsn` (4 non-EOL + 2 EOL).
+**v1 scope = 5 tools:** `create_project`, `list_projects`, `get_project`, `run_eol_sysml`, `run_eol_gsn` (3 project + 2 EOL).
 
-> ⛔ **EMF / Ecore tools are DEFERRED** (Ecore metamodel CRUD, EMF instances, codegen — 20 tools). That backend is subject to change, so they are **out of v1**. The audited detail is preserved in [`api/_deferred/EMF_API.md`](api/_deferred/EMF_API.md) for later re-activation. `list_generated_services` was dropped (no endpoint).
+> EMF / Ecore tools, `create_metamodel`, and `list_generated_services` are **excluded from v1.** The Ecore backend surface is unstable and the LLM-facing capability hints around those tools are not worth carrying. If/when the EMF backend stabilizes, re-audit and add tools then.
 
 ## Read in this order
 
 1. **[DESIGN_SPEC.md](DESIGN_SPEC.md)** — the why and the architecture: decisions, topology (frontend → Node proxy → agent), JWT passthrough, LangGraph + MongoDB checkpointer, contract/mock boundary, integration (copy-at-release).
-2. **[API_REFERENCE.md](API_REFERENCE.md)** — the **authoritative v1 outbound contract**: every backend endpoint the 6 tools call (method, path, body, response, auth, gotchas), the verbatim tool descriptions (§6), the per-request context block format (§7), and full JSON examples for happy + error paths (§8). Build the tools and the mock against this.
-3. **[prompts/](prompts/)** — the **verbatim system-prompt bodies** ported from Principia (`default`, `domain-model`, `requirement`, `state-machine`, `gsn`, and the appended `eol_reference`). Task 6 of the plan copies these into Python modules.
+2. **[API_REFERENCE.md](API_REFERENCE.md)** — the **authoritative v1 outbound contract**: every backend endpoint the 5 tools call (method, path, body, response, auth, gotchas), the verbatim tool descriptions (§5), the per-request context block format (§6), and full JSON examples for happy + error paths (§7). Build the tools and the mock against this.
+3. **[prompts/](prompts/)** — the system-prompt bodies ported from Principia for the 5 modes (`default`, `domain-model`, `requirement`, `state-machine`, `gsn`) plus the appended `eol_reference`. Task 6 of the plan copies these into Python modules. *Note: the v1 ports diverge from legacy by removing EMF/Ecore-only paragraphs that referenced tools v1 doesn't bind — each prompt doc explains its divergence.*
 4. **[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)** — the task-by-task TDD build plan (scaffold → schemas → PrincipiaClient → tools → prompts → LangGraph → `/ai/chat` → mock → packaging → CI). Steps use `- [ ]` checkboxes.
 
 **Self-sufficiency claim:** after these four, a colleague can implement v1 Isaac end-to-end against the bundled mock with **no need to grep Principia source.** If you find a place where you do need to look at Principia, please add the missing detail to the docs and open a PR — the goal is to keep the gap closed.
@@ -26,7 +26,6 @@ The [`api/`](api/) folder holds full, code-audited route inventories for the wid
 | [api/CAE_API.md](api/CAE_API.md) | Claims-Arguments-Evidence | none yet |
 | [api/DIGITAL_TWIN_API.md](api/DIGITAL_TWIN_API.md) | Digital Twin + Modelica/FMU sim | none yet |
 | [api/TRACEABILITY_API.md](api/TRACEABILITY_API.md) | Cross-model traceability | none yet |
-| [api/_deferred/EMF_API.md](api/_deferred/EMF_API.md) | EMF / Ecore (metamodel, instances, codegen) | **deferred** |
 
 ## Quick start (once the code exists per the plan)
 
