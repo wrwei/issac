@@ -9,8 +9,11 @@
 ## Read in this order
 
 1. **[DESIGN_SPEC.md](DESIGN_SPEC.md)** — the why and the architecture: decisions, topology (frontend → Node proxy → agent), JWT passthrough, LangGraph + MongoDB checkpointer, contract/mock boundary, integration (copy-at-release).
-2. **[API_REFERENCE.md](API_REFERENCE.md)** — the **authoritative v1 outbound contract**: every backend endpoint the 6 tools call (method, path, body, response, auth, gotchas) + the EOL contract. Build the tools and the mock against this.
-3. **[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)** — the task-by-task TDD build plan (scaffold → schemas → PrincipiaClient → tools → prompts → LangGraph → `/ai/chat` → mock → packaging → CI). Steps use `- [ ]` checkboxes.
+2. **[API_REFERENCE.md](API_REFERENCE.md)** — the **authoritative v1 outbound contract**: every backend endpoint the 6 tools call (method, path, body, response, auth, gotchas), the verbatim tool descriptions (§6), the per-request context block format (§7), and full JSON examples for happy + error paths (§8). Build the tools and the mock against this.
+3. **[prompts/](prompts/)** — the **verbatim system-prompt bodies** ported from Principia (`default`, `domain-model`, `requirement`, `state-machine`, `gsn`, and the appended `eol_reference`). Task 6 of the plan copies these into Python modules.
+4. **[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)** — the task-by-task TDD build plan (scaffold → schemas → PrincipiaClient → tools → prompts → LangGraph → `/ai/chat` → mock → packaging → CI). Steps use `- [ ]` checkboxes.
+
+**Self-sufficiency claim:** after these four, a colleague can implement v1 Isaac end-to-end against the bundled mock with **no need to grep Principia source.** If you find a place where you do need to look at Principia, please add the missing detail to the docs and open a PR — the goal is to keep the gap closed.
 
 ## Reference (out of v1 scope — for future tools)
 

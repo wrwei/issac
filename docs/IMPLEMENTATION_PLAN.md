@@ -612,7 +612,18 @@ git commit -m "feat: configurable instance-CRUD tools (route template door)"
 
 **Files:** `app/agent/prompts/*.py`, `tests/unit/test_prompts.py`
 
-- [ ] **Step 1: Port prompt text.** Copy each prompt string from Principia `server/core/services/ai/prompts/` into a same-named Python module exposing `PROMPT: str`: `default.py`, `domain_model.py`, `requirement.py`, `state_machine.py`, `gsn.py`, and `eol_reference.py` (the EOL reference appended to sysml/gsn modes).
+- [ ] **Step 1: Port prompt text.** The verbatim prompt bodies are pre-extracted in [`docs/prompts/`](prompts/). For each mode, copy the text between the `<!-- BEGIN -->` / `<!-- END -->` markers into a same-named Python module exposing `PROMPT: str`:
+
+| Doc | Python module |
+|---|---|
+| [`docs/prompts/default.md`](prompts/default.md) | `app/agent/prompts/default.py` |
+| [`docs/prompts/domain_model.md`](prompts/domain_model.md) | `app/agent/prompts/domain_model.py` |
+| [`docs/prompts/requirement.md`](prompts/requirement.md) | `app/agent/prompts/requirement.py` |
+| [`docs/prompts/state_machine.md`](prompts/state_machine.md) | `app/agent/prompts/state_machine.py` |
+| [`docs/prompts/gsn.md`](prompts/gsn.md) | `app/agent/prompts/gsn.py` |
+| [`docs/prompts/eol_reference.md`](prompts/eol_reference.md) | `app/agent/prompts/eol_reference.py` (two constants: `EOL_SYSML_REFERENCE` between `<!-- BEGIN_SYSML -->` / `<!-- END_SYSML -->`, and `EOL_GSN_REFERENCE` between `<!-- BEGIN_GSN -->` / `<!-- END_GSN -->`) |
+
+The eol-reference appending is mode-specific: sysml-prefixed modes (`domain-model`, `requirement`, `state-machine`) get `EOL_SYSML_REFERENCE`; `gsn` mode gets `EOL_GSN_REFERENCE`; `default` gets neither. See `docs/prompts/README.md` for the canonical dispatcher.
 
 - [ ] **Step 2: Write the failing test**
 
@@ -632,22 +643,27 @@ def test_unknown_mode_falls_back_to_default():
 
 - [ ] **Step 4: Write `app/agent/prompts/select.py`**
 
+> The legacy `eolReference.js` exports **two** constants (`EOL_SYSML_REFERENCE`, `EOL_GSN_REFERENCE`) — sysml-prefixed modes get the sysml one, the gsn mode gets the gsn one. Match this split (the prompt docs at [`docs/prompts/`](prompts/) hold the two strings separately for this reason).
+
 ```python
 from app.agent.prompts import default, domain_model, requirement, state_machine, gsn, eol_reference
 
 _BASE = {
-    "default": default.PROMPT,
-    "domain-model": domain_model.PROMPT,
-    "requirement": requirement.PROMPT,
+    "default":       default.PROMPT,
+    "domain-model":  domain_model.PROMPT,
+    "requirement":   requirement.PROMPT,
     "state-machine": state_machine.PROMPT,
-    "gsn": gsn.PROMPT,
+    "gsn":           gsn.PROMPT,
 }
-_WITH_EOL = {"gsn", "domain-model", "requirement", "state-machine"}
+_WITH_SYSML_EOL = {"domain-model", "requirement", "state-machine"}
+_WITH_GSN_EOL   = {"gsn"}
 
 def build_system_prompt(mode: str, context_info: str) -> str:
     base = _BASE.get(mode, _BASE["default"])
-    if mode in _WITH_EOL:
-        base = base + "\n\n" + eol_reference.PROMPT
+    if mode in _WITH_SYSML_EOL:
+        base += "\n\n" + eol_reference.EOL_SYSML_REFERENCE
+    elif mode in _WITH_GSN_EOL:
+        base += "\n\n" + eol_reference.EOL_GSN_REFERENCE
     return f"{base}\n\n{context_info}"
 ```
 
@@ -1027,7 +1043,7 @@ git commit -m "build: Dockerfile, start scripts, README for issac"
 
 **Files:** `docs/HANDOVER.md`, `docs/ACCEPTANCE.md`, `docs/porting-notes.md`, `.github/workflows/ci.yml`
 
-- [ ] **Step 1: Write `docs/HANDOVER.md`** — architecture diagram, local setup, the full 27-tool catalogue (table from the contract), how the mock works, where the boundary is. Copy the design spec into `docs/`.
+- [ ] **Step 1: Write `docs/HANDOVER.md`** — architecture diagram, local setup, the full v1 6-tool catalogue (table from [`API_REFERENCE.md` §6](API_REFERENCE.md#6-legacy-tool-descriptions-verbatim-for-parity)), how the mock works, where the boundary is. (The design spec already lives at [`docs/DESIGN_SPEC.md`](DESIGN_SPEC.md) — link to it; do not duplicate.)
 
 - [ ] **Step 2: Write `docs/ACCEPTANCE.md`** — the acceptance checklist from spec §9 (all 6 v1 tools callable: `create_project`, `list_projects`, `get_project`, `create_metamodel`, `run_eol_sysml`, `run_eol_gsn`; EMF tools deferred & `list_generated_services` dropped; mode-aware prompts, EOL via `/ai/eol`, JWT never logged, threadId persistence, CI green against mock).
 
