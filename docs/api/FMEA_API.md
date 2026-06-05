@@ -300,7 +300,34 @@ Every controller/service path that touches `severity`/`occurrence`/`detection`/`
 - Deleting an FMEA row: pulls the row `_id` from `FMEAModel.rows`.
 - Deleting an FMEA row does **NOT** auto-delete traceability docs that have the row as source/target — call the trace endpoints (`DELETE /traces/:targetId` for outgoing, or generic traceability routes for incoming) explicitly. The row's own outgoing trace doc *is* auto-cleaned when its last target is removed (§3.3).
 
-### 7.4 Identification & display names
+### 7.4 Cross-cutting ActivityLog mirror (Phase 9d-5)
+
+Every authenticated FMEA write is mirrored into the cross-cutting `ActivityLog` collection (the same one Traceability observers feed). Pattern:
+
+| FMEA action | ActivityLog entry |
+|---|---|
+| `FMEAModel.create(data, actor)` | `action='model:create'`, `targetType='FMEAModel'`, `targetId=fmea._id`, `targetName=fmea.name`, `model=fmea._id` |
+| `FMEAModel.update(id, patch, actor)` | `action='model:update'`, `deltas=[{path,type:'field',before,after}]` per changed field |
+| `FMEAModel.delete(id, actor)` | `action='model:delete'` |
+| `FMEAModel.transition(id, to, comment, actor)` | `action='model:update'` with `metadata={kind:'transition', fromState, toState, comment}` |
+| `FMEAModel.createNewRevision(id, actor)` | TWO entries: `model:create` for new FMEA with `metadata={kind:'fork', previousRevisionId}` + `model:update` for source supersede |
+| `FMEARow.create(data, actor)` | `action='element:create'`, `targetType='FMEARow'`, `model=fmeaModel` |
+| `FMEARow.update(id, patch, actor)` | `action='element:update'`, `deltas` per changed field. No-op updates produce no entry. |
+| `FMEARow.delete(id, actor)` | `action='element:delete'` |
+| `FMEARow.bulkUpdate(entries, actor)` | One `element:update` per row whose patch actually changed fields |
+
+Conventions:
+- The `model` field on each row event points at the parent FMEA's `_id` so consumers can filter "all activity on this FMEA" with one indexed query.
+- `targetName` on row events is `"<itemLabel> — <failureMode>"` (matches the format `TraceabilityService.resolveElements` uses).
+- **Logging is best-effort** — wrapped in try/catch in the service. A log-emit failure never breaks the underlying write. Failures are warned to the server console.
+- Activity mirroring is **opt-in** via the actor parameter (same pattern as `revisionHistory`). Calls without `actor` produce no log entries (back-compat for tests + seed scripts).
+
+Read API (existing `ActivityLog` endpoints, no FMEA-specific routes):
+- `GET /adminapi/activitylog/recent` — global feed; filter by `?action=model:update&targetType=FMEAModel`
+- `GET /adminapi/activitylog/byTarget/:id` — "history of this FMEA / row"
+- `GET /adminapi/activitylog/byUser/:userId` — "what did Alice do this week"
+
+### 7.5 Identification & display names
 
 When you need a human-readable label for an FMEA row in a cross-model context (e.g. inside a traceability link list), the canonical form is `"<itemLabel> — <failureMode>"` — that's what `TraceabilityService.resolveElement` returns for `fmearows` lookups.
 
