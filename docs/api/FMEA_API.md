@@ -69,6 +69,8 @@ The FMEA / FMECA / FMEDA container. Owns rows by reference (rows live in their o
 | `ratingScheme` | `{min, max, levelLabels?}` | no | default `{min:1, max:10, levelLabels:null}` |
 | `rows` | [ObjectId(FMEARow)] | no | maintained by row-CRUD endpoints in user-visible order; do not patch directly |
 | `spreadsheetSnapshot` | Mixed | no | opaque editor-state blob (positions, widths, frozen panes, etc.) |
+| `approvalStatus` | enum `draft\|in_review\|approved\|released\|superseded` | no | **IEC 60812 §5.11 / ISO 26262 §6** state-machine state. Defaults to `draft`. Mutated only via `POST /:id/transition`. (Phase 9d-2, 2026-06-05) |
+| `approvalEvents` | `[{ transitionedAt, transitionedBy, fromState, toState, comment, snapshot }]` | no | Append-only audit trail of state transitions, with an immutable snapshot of the FMEA header at each transition. Mutated only via `POST /:id/transition`. |
 
 ### 2.2 Routes
 
@@ -84,6 +86,8 @@ The FMEA / FMECA / FMEDA container. Owns rows by reference (rows live in their o
 | 8 | PUT | `/modelling/fmea/model/:id/addcollaborator` | Body `{ userId }`. Idempotent via `$addToSet`. |
 | 9 | DELETE | `/modelling/fmea/model/:id/removecollaborator/:userId` | `$pull`. |
 | 10 | DELETE | `/modelling/fmea/model/:id` | **Cascading delete:** drops every row in `fmearows`, pulls the id from any Project's `fmeaModels[]`, then deletes the header. Idempotent (returns `null` if already gone). |
+| 10a | POST | `/modelling/fmea/model/:id/transition` | Body `{ to, comment? }`. Transition the approval state machine. State machine: `draft → in_review → approved → released → superseded`; backward `in_review → draft` and `approved → in_review` allowed for revisions. `400` on illegal transition, `404` on missing FMEA. Appends an `approvalEvents[]` entry with snapshot. (Phase 9d-2, 2026-06-05) |
+| 10b | GET | `/modelling/fmea/model/:id/approval-events` | Returns the `approvalEvents[]` audit trail in chronological order. `404` on missing FMEA. |
 
 ### 2.3 Listing all of a user's FMEAs (mirror of Projects)
 
@@ -116,6 +120,7 @@ One row per analysis line: item + function + failure mode + effect + cause + con
 | `effectLocal`, `effectNextHigher`, `effectEnd` | String | **IEC 60812 §5.6** three-level effects. Local = on the item; Next-higher = on parent assembly; End = on system / mission. Added in Phase 9a (2026-06-05). Recommended for new rows; back-compat path keeps the legacy `effect` field. |
 | `currentControls` | String | **derived** when either of the structured controls fields below are non-empty (joined as `"Prevention: x \| Detection: y"`). Same preserve-on-empty back-compat rule as `effect`. |
 | `preventionControls`, `detectionControls` | String | **AIAG-VDA 2019** controls split. Prevention controls justify the Occurrence rating; detection controls justify the Detection rating. Added in Phase 9b (2026-06-05). Recommended for new rows; back-compat path keeps the legacy `currentControls` field. |
+| `revisionHistory` | `[{ revisedAt, revisedBy, changeKind, fieldsChanged, diff, rationale }]` | **IEC 60812 §5.11 / ISO 26262 §6** append-only audit trail. One entry per create/update event that went through an actor-aware service call. Delete is captured via the activity log (deferred follow-up). See [§3.4 retrieval](#34-row-revision-history) and [§8 schema](#5-fmea-model-header-modellingfmeamodel) (Phase 9d-1, 2026-06-05). |
 | `severity`, `occurrence`, `detection` | Number\|null | per-row ratings within the model's `ratingScheme` |
 | `rpn` | Number\|null | **derived** = S × O × D |
 | `recommendedAction`, `responsibility`, `actionTaken` | String | action arc (responsibility is free-text in v1) |
@@ -150,6 +155,14 @@ These routes are **wrappers around** `/modelling/traceability/*` (see `TRACEABIL
 | 17 | GET | `/modelling/fmea/row/:id/traces` | All traces touching the row, in both directions, with the other endpoint resolved to `{ id, type, name }`. Shape: `[{ traceId, direction: 'outgoing'\|'incoming', element }]`. |
 | 18 | POST | `/modelling/fmea/row/:id/traces` | Body `{ targetId, projectId }`. Appends `targetId` to the **row's own outgoing trace doc** (one trace per row, `source = rowId`). Creates the trace doc on first call; idempotent via `$addToSet`. `400` on missing params. |
 | 19 | DELETE | `/modelling/fmea/row/:id/traces/:targetId` | Pulls `targetId` from the row's trace doc. **If the doc becomes empty, the trace doc itself is deleted** (so empty traces never linger). |
+
+### 3.4 Row revision history (Phase 9d-1)
+
+| # | Method | Path | Purpose |
+|---|---|---|---|
+| 19a | GET | `/modelling/fmea/row/:id/history` | Returns the row's append-only `revisionHistory[]` array (per IEC 60812 §5.11 / ISO 26262 §6). Each entry: `{ revisedAt, revisedBy (User _id), changeKind: 'create'\|'update', fieldsChanged[], diff: { field: { from, to } }, rationale }`. Empty array for rows created before Phase 9d-1 or seeded without an actor. |
+
+Write side: revision entries are appended **only** when the controller passes an actor — i.e. when the request is authenticated. The actor's `userId` populates `revisedBy`; an optional `rationale` may be passed via the request body's `_rationale` field or the `X-FMEA-Rationale` header. No-op updates (patch where every field equals the existing value) do not append an entry.
 
 > **Implementation detail:** the row owns at most one trace doc (with `source = rowId`); incoming traces from other elements are read but not managed here. To create an *incoming* trace to a row, the other end must POST to its own `/traces` endpoint or use the generic `/modelling/traceability/add` route.
 
