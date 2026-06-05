@@ -72,6 +72,8 @@ The FMEA / FMECA / FMEDA container. Owns rows by reference (rows live in their o
 | `approvalStatus` | enum `draft\|in_review\|approved\|released\|superseded` | no | **IEC 60812 §5.11 / ISO 26262 §6** state-machine state. Defaults to `draft`. Mutated only via `POST /:id/transition`. (Phase 9d-2, 2026-06-05) |
 | `approvalEvents` | `[{ transitionedAt, transitionedBy, fromState, toState, comment, snapshot }]` | no | Append-only audit trail of state transitions, with an immutable snapshot of the FMEA header at each transition. Mutated only via `POST /:id/transition`. |
 
+> **Read-only enforcement (Phase 9d-3, 2026-06-05):** when `approvalStatus` is `released` or `superseded`, **every write to the FMEA AND to its rows is rejected with HTTP 400** and a message of the form `"FMEA is in 'released' state and is read-only. Transition to 'superseded' to retire it and create a new revision."` The only mutation still allowed is `POST /:id/transition` itself (so `released → superseded` remains reachable). Reads (`GET /:id`, `/:id/bulk`, `/:id/history`, `/:id/approval-events`, row reads, trace reads) are always allowed.
+
 ### 2.2 Routes
 
 | # | Method | Path | Purpose |
