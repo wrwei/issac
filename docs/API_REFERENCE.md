@@ -5,23 +5,27 @@
 
 > Audited directly from the Node/Express source (`principia_prototype/server/core/`) and the Java Micronaut source (`principia_prototype/java-services/`). Where the live backend and the legacy in-process assistant disagree, the **REST endpoint** is authoritative — the agent calls REST, not the in-process service layer.
 
-> **v1 active scope = 5 tools:** `create_project`, `list_projects`, `get_project`, `run_eol_sysml`, `run_eol_gsn` (3 project + 2 EOL).
+> **v1 active scope = ~43 tools (hybrid):** direct REST tools for Projects (3) + FMEA / FMECA / FMEDA (25) + Traceability (13); EOL tools for SysML and GSN (2). See [§7 Complete v1 tool catalogue](#7-complete-v1-tool-catalogue) for the full list with descriptions.
 
 ---
 
 ## Domain API references
 
-For building **future** agent tools against the wider platform, see the per-domain references in [`api/`](api/) — full, code-audited route inventories (all **out of v1 scope**):
+The detailed per-domain audits live in [`api/`](api/):
 
-| Domain | Doc | v1 agent access today |
+| Domain | Doc | v1 agent access |
 |---|---|---|
+| Projects | (in this file, §2) | direct REST (3 tools) |
+| **FMEA / FMECA / FMEDA** | [`api/FMEA_API.md`](api/FMEA_API.md) | **direct REST (25 tools)** |
+| **Traceability + digital thread** | [`api/TRACEABILITY_API.md`](api/TRACEABILITY_API.md) | **direct REST (13 of 23 routes bound)** |
 | SysML v2 (95+ element types, config-driven) | [`api/SYSML_API.md`](api/SYSML_API.md) | via EOL (`run_eol_sysml`) only |
 | GSN (Goal Structuring Notation) | [`api/GSN_API.md`](api/GSN_API.md) | via EOL (`run_eol_gsn`) only |
 | CAE (Claims-Arguments-Evidence) | [`api/CAE_API.md`](api/CAE_API.md) | none yet (full REST exists) |
-| Digital Twin (3D + telemetry) + Modelica/FMU simulation | [`api/DIGITAL_TWIN_API.md`](api/DIGITAL_TWIN_API.md) | none yet (full REST exists) |
-| Traceability (cross-model links + digital thread) | [`api/TRACEABILITY_API.md`](api/TRACEABILITY_API.md) | none yet (full REST exists) |
+| Digital Twin + Modelica/FMU simulation | [`api/DIGITAL_TWIN_API.md`](api/DIGITAL_TWIN_API.md) | none yet (full REST exists) |
 
-Add domain tools later by following the same table-driven pattern (`specs.py` + `make_rest_tool`).
+**Why hybrid?** SysML and GSN have 100+ element types — binding one tool per route would explode the LLM's tool list past the ~50–100 selection-accuracy boundary. EOL is a single tool that gives the agent full programmatic access to all element types via the Epsilon Object Language (see the [`prompts/eol_reference.md`](prompts/eol_reference.md) appended to the SysML and GSN mode prompts). FMEA + Traceability are narrower, mutation-heavy surfaces where typed argument schemas and atomic per-call semantics matter more — direct REST tools fit them naturally.
+
+Add more direct-REST surfaces later by following the same table-driven pattern (`specs.py` + `make_rest_tool`).
 
 ---
 
@@ -72,95 +76,189 @@ The "all my projects" list requires BOTH:
 
 ---
 
-## 3. EOL Execution (`run_eol_sysml`, `run_eol_gsn`)
+## 3. FMEA / FMECA / FMEDA (25 tools, direct REST)
+
+The FMEA / FMECA / FMEDA surface is **new in v1** (not in legacy Isaac). Five routers under `/modelling/fmea/...`:
+
+| Prefix | Tools | What it is |
+|---|---|---|
+| `/modelling/fmea/model` | 8 | FMEA header CRUD + collaborators (cascade-deletes rows on delete) |
+| `/modelling/fmea/row` | 9 | Per-row CRUD + bulk ops + reorder + per-row trace shortcuts |
+| `/modelling/fmea/component-profile` | 3 | Per-project FIT + failure-mode distributions (drives FMEDA row generation) |
+| `/modelling/fmea/review` | 4 | AI Critique runs (4 LLM checks) + per-finding triage |
+| `/modelling/fmea/export` | 1 | XLSX / DOCX export (binary) |
+
+**Key shapes** (full audit in [`api/FMEA_API.md`](api/FMEA_API.md)):
+- `FMEAModel.analysisKind ∈ {FMEA, FMECA, FMEDA}` configures which row fields are populated and which derived fields are computed (RPN, modeCriticality, singlePointFailureRate).
+- **Derived fields are silently stripped from request bodies** and recomputed server-side — agents must never set `rpn`, `revisedRpn`, `modeCriticality`, `singlePointFailureRate`.
+- Primary "load everything" endpoint: `GET /modelling/fmea/model/:id/bulk` (header + rows + per-row `traceCount`).
+- `list_fmeas` is a **2-call helper** (owner + collaborator merge), mirroring `list_projects`.
+- Export is **binary** (`Content-Type: application/vnd.openxmlformats-...`); errors come back as JSON.
+- The Review endpoint is **synchronous** — `POST /modelling/fmea/review/` blocks until all 4 LLM checks complete; agents should expect long latency.
+
+See the full tool catalogue in [§7](#7-complete-v1-tool-catalogue) and the detailed audit in [`api/FMEA_API.md`](api/FMEA_API.md).
+
+---
+
+## 4. Traceability + digital thread (13 tools, direct REST)
+
+Cross-model traceability links (model-type-agnostic ObjectId references) plus a V-Model digital-thread report. Mounted under `/modelling/traceability/...`. Full router has 23 routes; v1 binds **13 curated tools** (CRUD + digital thread + element resolution + the core observer ops); the more advanced observer-staleness diff routes are deferred.
+
+**Key shapes** (full audit in [`api/TRACEABILITY_API.md`](api/TRACEABILITY_API.md)):
+- A link has `source: ObjectId` + `targets: [ObjectId]` + `projectID`. The two endpoint fields are **untyped** — they may point at any domain collection (`selements`, `sacmelements`, `fmearows`, `eclasses`, `modelicamodels`, `fmumodels`, `digitaltwinmodels`).
+- `resolve_elements(ids)` is the **cross-collection id→{type,name} helper** the agent needs to render link endpoints. It probes every domain collection in parallel; FMEA rows resolve as `"<itemLabel> — <failureMode>"`.
+- `get_digital_thread(projectID)` returns the rich V-Model coverage report: phase coverage, cross-phase link matrix, and per-link source/target phase classification (9 fixed phases: `requirements_analysis, system_design, subsystem_design, module_design, implementation, inspections, integration, readiness, acceptance`).
+- `remove_trace_target` is a **DELETE with a body** that edits the link's `targets` array (NOT a link delete).
+- Observer routes (`/:id/observers*`) implement "digital thread watchers" that snapshot a property's value and detect drift over time. v1 binds add/list/remove only; the staleness-check + refresh routes are deferred.
+
+See the full tool catalogue in [§7](#7-complete-v1-tool-catalogue) and the detailed audit in [`api/TRACEABILITY_API.md`](api/TRACEABILITY_API.md).
+
+---
+
+## 5. EOL Execution (`run_eol_sysml`, `run_eol_gsn`)
 
 The agent calls a single **new Node route**; Node proxies to the Java Epsilon service. The agent never calls Java directly and never holds the Java token. This is the primary way the v1 agent reads/operates on SysML and GSN models.
 
-### 3.1 Agent-facing: `POST /ai/eol`
+### 5.1 Agent-facing: `POST /ai/eol`
 - **Request:** `{ "language": "eol", "program": "<eolScript>", "sysmlModelId"?: "<id>", "gsnModelId"?: "<id>" }`.
 - **Routing:** `gsnModelId` present → GSN backend (`/epsilon/gsn`); otherwise SysML backend (`/epsilon/mongodb`), passing `sysmlModelId` through (may be absent → queries all elements).
 - **Response:** `{ "output": "<stdout>", "generatedText"?: "<egl only>", "error"?: "<msg>" }`. On success `output` defaults to `"(no output)"` when empty. On error, `{ error, output }` (the Java side sets both to the message).
 
-### 3.2 Underlying Java endpoints (reference; agent does NOT call these directly)
+### 5.2 Underlying Java endpoints (reference; agent does NOT call these directly)
 - `POST /epsilon/mongodb` (SysML) — `RunEpsilonMongoDBRequest`: `language` (req), `program` (req), optional `secondProgram`, `connectionString`, `databaseName`, `collectionName` (default `selements`), `modelName` (default `"SysML"` → the `SysML!` prefix), `ownerPackageId`, `sysmlModelId`. The agent sends only `{ language, program, sysmlModelId? }`.
 - `POST /epsilon/gsn` (GSN/SACM) — `RunEpsilonGSNRequest`: same shape, `collectionName` default `sacmelements`, `modelName` default `"GSN"` → the `GSN!` prefix, `gsnModelId`.
 - **Response DTO `EpsilonExecutionResponse`:** `output` (always set for `eol`; stdout from `println`), `error`, `generatedText` (EGL only), `generatedFiles` (EGX/pinset only). Changes are **persisted to MongoDB** (Mongo-backed model).
 
-### 3.3 EOL scripting conventions (for tool descriptions / prompts)
+### 5.3 EOL scripting conventions (for tool descriptions / prompts)
 - **SysML:** use the `SysML!` model prefix, e.g. `SysML!SPartDefinition.all`. `println()` to emit output. `sysmlModelId` scopes to one model; omit → all SysML elements.
 - **GSN:** use the `GSN!` prefix, e.g. `GSN!Goal.all` (GSN + SACM elements). `gsnModelId` scopes; omit → all.
 - The agent should always pass the current model id when one is in context (the system prompt enforces this). Only `println()` output reaches `output`; plain `eol` never populates `generatedText`.
 
 ---
 
-## 4. Quick map: v1 tool → endpoint
+## 6. Quick map: tool group → endpoint base
 
-| Tool | Endpoint(s) | Status |
+| Group | Tools | Endpoint base |
 |---|---|---|
-| create_project | `POST /user/project/add/:userId` | ✅ |
-| list_projects | `GET /user/project/getByOwner/:userId` + `GET /user/project/getByCollaborator/:userId` | ✅ (2 calls) |
-| get_project | `GET /user/project/get/:id` \| `getByName/:name` | ✅ |
-| run_eol_sysml / run_eol_gsn | `POST /ai/eol` → Java `/epsilon/mongodb` \| `/epsilon/gsn` | ✅ (new Node route) |
+| Projects | 3 | `/user/project/...` |
+| FMEA Model | 8 | `/modelling/fmea/model/...` |
+| FMEA Row | 9 | `/modelling/fmea/row/...` |
+| FMEA Component Profile | 3 | `/modelling/fmea/component-profile/...` |
+| FMEA Review | 4 | `/modelling/fmea/review/...` |
+| FMEA Export | 1 | `/modelling/fmea/export/...` |
+| Traceability | 13 | `/modelling/traceability/...` |
+| EOL | 2 | `/ai/eol` (Node) → Java `/epsilon/mongodb` \| `/epsilon/gsn` |
+
+**Per-tool name + description + endpoint + argument schema:** see [§7 Complete v1 tool catalogue](#7-complete-v1-tool-catalogue) below.
 
 ---
 
-*Generated from a read-only audit of the Principia backend. If a discrepancy is found during implementation, the running backend is the source of truth — update this doc and the `outbound-principia.openapi.yaml` contract together.*
+## 7. Complete v1 tool catalogue
+
+This is the **canonical list of all ~43 v1 tools** the LLM sees. Build the `TOOL_SPECS` table in `app/tools/specs.py` from this catalogue.
+
+**Convention:**
+- **Tool name** is the LLM-visible identifier.
+- **Description** is the LLM-visible string (concise, action-oriented, mentions what's returned).
+- **Endpoint** is the Principia REST route the tool calls.
+- **Args** lists the arguments the LLM provides (`*` = required). `userId` / `projectId` / `fmeaId` etc. are injected from per-request context where they correspond to the current context (`req.userId`, `req.currentProjectId`); otherwise the LLM provides them.
+
+### 7.1 Projects (3 tools, from `AIService.js` legacy descriptions)
+
+| Tool | Description | Endpoint | Args |
+|---|---|---|---|
+| `create_project` | Creates a new project with the given name and optional description. Returns the created project with its ID. | `POST /user/project/add/{userId}` | `userId*` (context), `name*`, `description` |
+| `list_projects` | Lists all projects owned by or shared with the current user. Returns an array of projects. | (2 calls: owner + collaborator) | `userId*` (context) |
+| `get_project` | Gets detailed information about a specific project by its ID or name. | `GET /user/project/get/{projectId}` \| `getByName/{projectName}` | `projectId`, `projectName` (one required) |
+
+### 7.2 FMEA Model (8 tools)
+
+| Tool | Description | Endpoint | Args |
+|---|---|---|---|
+| `create_fmea` | Creates a new FMEA / FMECA / FMEDA model document. Returns the created model. | `POST /modelling/fmea/model/` | `name*`, `description`, `analysisKind` (`FMEA\|FMECA\|FMEDA`), `subjectElement`, `linkedSysmlModel`, `ratingScheme` |
+| `get_fmea` | Gets an FMEA header (no rows). | `GET /modelling/fmea/model/{id}` | `id*` |
+| `get_fmea_bulk` | Gets an FMEA header AND all its rows (sorted by row order, each row stamped with traceCount). The primary "load everything" call. | `GET /modelling/fmea/model/{id}/bulk` | `id*` |
+| `list_fmeas` | Lists all FMEAs owned by or shared with the current user. Returns an array. | (2 calls: owner + collaborator) | `userId*` (context) |
+| `update_fmea` | Updates safe fields on an FMEA header (name, description, analysisKind, subjectElement, linkedSysmlModel, ratingScheme). Cannot change owner, rows, elementId, or id. | `PUT /modelling/fmea/model/{id}` | `id*`, `patch*` (object) |
+| `add_fmea_collaborator` | Adds a collaborator to an FMEA (idempotent). | `PUT /modelling/fmea/model/{id}/addcollaborator` | `id*`, `userId*` |
+| `remove_fmea_collaborator` | Removes a collaborator from an FMEA. | `DELETE /modelling/fmea/model/{id}/removecollaborator/{userId}` | `id*`, `userId*` |
+| `delete_fmea` | Deletes an FMEA and cascades — removes every row, then deletes the header. Idempotent (returns null if already gone). | `DELETE /modelling/fmea/model/{id}` | `id*` |
+
+### 7.3 FMEA Rows (9 tools)
+
+| Tool | Description | Endpoint | Args |
+|---|---|---|---|
+| `create_fmea_row` | Creates one FMEA row. Derived fields (rpn, revisedRpn, modeCriticality, singlePointFailureRate) are computed server-side and must not be set. | `POST /modelling/fmea/row/` | `fmeaModel*`, `rowOrder*`, plus any FMEARow fields |
+| `bulk_create_fmea_rows` | Inserts many rows into one FMEA in a single round-trip. Each row's elementId is regenerated server-side. | `POST /modelling/fmea/row/bulk-create` | `fmeaModel*`, `rows*` (array) |
+| `bulk_update_fmea_rows` | Applies many per-row patches in a single round-trip. Rows that don't exist are silently skipped. Returns the rows actually updated. | `POST /modelling/fmea/row/bulk-update` | `entries*` (array of `{id, fields}`) |
+| `update_fmea_row` | Updates one FMEA row. Derived fields are recomputed; restricted fields silently stripped. | `PUT /modelling/fmea/row/{id}` | `id*`, `fields*` (object) |
+| `set_fmea_row_order` | Reorders one row by setting its rowOrder. Other rows shift to keep the user-visible order consistent. | `PUT /modelling/fmea/row/{id}/order` | `id*`, `newOrder*` |
+| `delete_fmea_row` | Deletes one row and pulls its id from FMEAModel.rows. Does NOT auto-delete inbound traceability links. | `DELETE /modelling/fmea/row/{id}` | `id*` |
+| `get_fmea_row_traces` | Lists every traceability link touching this row, in both directions, with the other endpoint resolved to {id, type, name}. | `GET /modelling/fmea/row/{id}/traces` | `id*` |
+| `add_fmea_row_trace` | Appends a target to this row's outgoing trace doc (creates the doc on first call; idempotent). | `POST /modelling/fmea/row/{id}/traces` | `id*`, `targetId*`, `projectId*` |
+| `remove_fmea_row_trace` | Pulls a target from the row's outgoing trace doc. The trace doc is auto-deleted when its last target is removed. | `DELETE /modelling/fmea/row/{id}/traces/{targetId}` | `id*`, `targetId*` |
+
+### 7.4 FMEA Component Profile (3 tools)
+
+The per-project reliability library: FIT failure rate + weighted failure-mode distribution per SysML SPartDefinition. Drives FMEDA row generation.
+
+| Tool | Description | Endpoint | Args |
+|---|---|---|---|
+| `list_component_profiles` | Lists all component reliability profiles for the project. | `GET /modelling/fmea/component-profile/?projectId={projectId}` | `projectId*` (context) |
+| `upsert_component_profiles` | Upserts many component profiles in one call. If any failure-mode distribution is invalid (doesn't sum to 1), returns 400 with `data.offenders[]` pinpointing the bad entries. | `POST /modelling/fmea/component-profile/upsert-batch` | `projectId*` (context), `entries*` (array of `{partDefinition, fit, failureModes}`) |
+| `delete_component_profile` | Deletes one component profile by id. | `DELETE /modelling/fmea/component-profile/{id}` | `id*` |
+
+### 7.5 FMEA Review (4 tools)
+
+AI Critique runs (4 LLM checks: coverage, mitigation, evidenceGap, causeEffect). Findings are persisted and dedup'd against dismissed-finding fingerprints across runs.
+
+| Tool | Description | Endpoint | Args |
+|---|---|---|---|
+| `start_fmea_review` | Starts a new AI Critique review of an FMEA (4 LLM checks). SYNCHRONOUS — blocks until all checks complete. Returns the persisted review with findings. | `POST /modelling/fmea/review/` | `fmeaId*` |
+| `list_fmea_reviews` | Lists past reviews of an FMEA, newest first. | `GET /modelling/fmea/review/?fmeaId={fmeaId}` | `fmeaId*` |
+| `get_fmea_review` | Gets one review (with all embedded findings) by id. | `GET /modelling/fmea/review/{id}` | `id*` |
+| `set_fmea_finding_status` | Marks one finding as accepted, dismissed, or pending. Dismissed-finding fingerprints are remembered across future reviews. | `PATCH /modelling/fmea/review/{reviewId}/finding/{findingId}` | `reviewId*`, `findingId*`, `status*` (`accepted\|dismissed\|pending`) |
+
+### 7.6 FMEA Export (1 tool)
+
+| Tool | Description | Endpoint | Args |
+|---|---|---|---|
+| `export_fmea` | Exports an FMEA to XLSX or DOCX. Returns a downloadable file. | `GET /modelling/fmea/export/{id}?format={xlsx\|docx}` | `id*`, `format*` (`xlsx\|docx`) |
+
+> The response body is **binary** (the file). The agent's PrincipiaClient should detect non-JSON content-types and surface a download handle rather than try to parse the body.
+
+### 7.7 Traceability (13 tools)
+
+Cross-model links (untyped ObjectId references between any two entities in any domain collection), with the digital-thread report layered on top. Full router has 23 routes; v1 binds the 13 below; the advanced observer-staleness diff routes are deferred.
+
+| Tool | Description | Endpoint | Args |
+|---|---|---|---|
+| `add_trace` | Creates a traceability link from one source element to one or more targets in a project. | `POST /modelling/traceability/add` | `source*`, `targets*` (array), `projectID*`, `name`, `description` |
+| `get_trace` | Gets one traceability link by id. | `GET /modelling/traceability/get/{id}` | `id*` |
+| `list_traces_by_project` | Lists all traceability links in a project. | `GET /modelling/traceability/getByProject/{projectID}` | `projectID*` (context) |
+| `list_traces_by_source` | Lists all traceability links where the given element is the source. | `GET /modelling/traceability/getBySource/{source}` | `source*` |
+| `list_traces_by_target` | Lists all traceability links where the given element is among the targets. | `GET /modelling/traceability/getByTarget/{targetID}` | `targetID*` |
+| `list_traces_by_entity` | Returns links where the given element appears as source AND as target. Shape: `{asSource, asTarget}`. | `GET /modelling/traceability/getByEntity/{entityID}` | `entityID*` |
+| `get_digital_thread` | Returns the V-Model digital-thread report for a project: phase coverage, cross-phase link matrix, and per-link source/target phase classification. | `GET /modelling/traceability/digitalThread/{projectID}` | `projectID*` (context) |
+| `update_trace` | Updates safe fields on a traceability link (name, description, source, targets). projectID is not updatable. Returns the updateOne result, not the document. | `PUT /modelling/traceability/update/{id}` | `id*`, `patch*` (object) |
+| `add_trace_target` | Adds a target to a traceability link (idempotent via $addToSet). | `PUT /modelling/traceability/addTarget/{id}` | `id*`, `targetID*` |
+| `remove_trace_target` | Removes a target from a traceability link. NOTE: this is a DELETE-with-body that only edits the targets array — does NOT delete the link itself. | `DELETE /modelling/traceability/removeTarget/{id}` | `id*`, `targetID*` |
+| `resolve_elements` | Resolves a batch of element IDs to their {type, name} across all domain collections (SysML, GSN/CAE, FMEA, Ecore, Modelica, FMU, Digital Twin parts). Essential for rendering trace endpoints to humans. | `POST /modelling/traceability/resolveElements` | `ids*` (array of element id strings) |
+| `delete_trace` | Deletes one traceability link by id and pulls it from the project's traceability_models. | `DELETE /modelling/traceability/delete/{id}` | `id*` |
+| `delete_traces_by_entity` | Deletes every traceability link that has the given element as source OR as a target. Returns `{deletedAsSource, deletedAsTarget}`. | `DELETE /modelling/traceability/deleteByEntity/{entityID}` | `entityID*` |
+
+### 7.8 EOL (2 tools, from `AIService.js` legacy descriptions)
+
+| Tool | Description | Endpoint | Args |
+|---|---|---|---|
+| `run_eol_sysml` | Executes an EOL (Epsilon Object Language) script against the current SysML v2 model in MongoDB. Use this to query, create, modify, or delete SysML model elements. The script output (from println statements) is returned. Changes are persisted to MongoDB after execution. | `POST /ai/eol` (gsnModelId absent) | `eolScript*` (use `SysML!` prefix, e.g. `SysML!SPartDefinition.all`), `sysmlModelId` (context) |
+| `run_eol_gsn` | Executes an EOL (Epsilon Object Language) script against the current GSN (Goal Structuring Notation) model in MongoDB. Use this to query, create, modify, or delete GSN/SACM elements. The script output (from println statements) is returned. Changes are persisted to MongoDB after execution. | `POST /ai/eol` (gsnModelId present) | `eolScript*` (use `GSN!` prefix, e.g. `GSN!Goal.all`), `gsnModelId` (context) |
+
+For full EOL programming reference (S-prefix convention, syntax essentials, type hierarchy), see [`prompts/eol_reference.md`](prompts/eol_reference.md).
 
 ---
 
-## 5. Legacy tool descriptions (verbatim, for parity)
-
-These are the **exact strings** the legacy in-process Isaac agent passed to the LLM for the 5 v1 tools, lifted verbatim from `principia_prototype/server/core/services/ai/AIService.js`. **Use these strings as the `name`, `description`, and `args_schema` field descriptions** in `app/tools/specs.py` / `app/tools/eol_tools.py` / `app/tools/project_tools.py` (Tasks 4 & 5 of [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md)). The plan's example strings are placeholders; these are the canonical ones. Acceptance §9 *"behaviourally equivalent to current Isaac"* requires them.
-
-### 5.1 `create_project`
-- **Description:** *Creates a new project with the given name and optional description. Returns the created project with its ID.*
-- **Parameters:**
-
-| Name | Type | Required | Description |
-|---|---|---|---|
-| `name` | string | yes | The name of the project to create |
-| `description` | string | no | Optional description of the project |
-
-> `userId` is injected from per-request state (path param), not asked from the LLM. See §6.
-
-### 5.2 `list_projects`
-- **Description:** *Lists all projects owned by or shared with the current user. Returns an array of projects.*
-- **Parameters:** none.
-
-> Implementation is a 2-call merge (`/getByOwner/:userId` + `/getByCollaborator/:userId`) — see §2.2. `userId` comes from per-request state.
-
-### 5.3 `get_project`
-- **Description:** *Gets detailed information about a specific project by its ID or name.*
-- **Parameters:**
-
-| Name | Type | Required | Description |
-|---|---|---|---|
-| `projectId` | string | no¹ | The MongoDB ID of the project |
-| `projectName` | string | no¹ | The name of the project (alternative to projectId) |
-
-¹ At least one of `projectId` / `projectName` must be present. Prefer `projectId` (populated, deterministic — see §2.3).
-
-### 5.4 `run_eol_sysml`
-- **Description:** *Executes an EOL (Epsilon Object Language) script against the current SysML v2 model in MongoDB. Use this to query, create, modify, or delete SysML model elements. The script output (from println statements) is returned. Changes are persisted to MongoDB after execution.*
-- **Parameters:**
-
-| Name | Type | Required | Description |
-|---|---|---|---|
-| `eolScript` | string | yes | The EOL script to execute. Use 'SysML!' as the model prefix (e.g., SysML!SPartDefinition.all). Use println() to output results. |
-| `sysmlModelId` | string | no | The MongoDB ID of the SysMLModel to scope the query to. If not provided, queries all SysML elements. |
-
-### 5.5 `run_eol_gsn`
-- **Description:** *Executes an EOL (Epsilon Object Language) script against the current GSN (Goal Structuring Notation) model in MongoDB. Use this to query, create, modify, or delete GSN/SACM elements. The script output (from println statements) is returned. Changes are persisted to MongoDB after execution.*
-- **Parameters:**
-
-| Name | Type | Required | Description |
-|---|---|---|---|
-| `eolScript` | string | yes | The EOL script to execute. Use 'GSN!' as the model prefix (e.g., GSN!Goal.all). Use println() to output results. |
-| `gsnModelId` | string | no | The MongoDB ID of the GSNModel to scope the query to. If not provided, queries all GSN elements. |
-
----
-
-## 6. Context block format (injected per request)
+## 8. Context block format (injected per request)
 
 Every `/ai/chat` request includes optional context fields (`userId`, `currentProjectId`, `currentDsmId`, `currentSysmlModelId`, `currentGsnModelId`). The agent renders these into a **"Current Context"** block that is appended to the mode prompt as part of the system message. The legacy renderer (in `AIService.js` lines ~700–740) builds the block exactly as below — **match this format verbatim** so the LLM behaviour matches Isaac.
 
@@ -184,11 +282,11 @@ This block goes into `_context_info()` in `app/routers/chat.py` (Task 9 Step 3 o
 
 ---
 
-## 7. Concrete request / response examples
+## 9. Concrete request / response examples
 
-The shapes in §2–3 are written declaratively. The examples below are full JSON bodies a tool author can paste into curl to exercise the contract — and the mock author can return verbatim to keep test traffic realistic.
+The shapes in §2–5 are written declaratively. The examples below are full JSON bodies a tool author can paste into curl to exercise the contract — and the mock author can return verbatim to keep test traffic realistic.
 
-### 7.1 `/ai/chat` — agent inbound contract
+### 9.1 `/ai/chat` — agent inbound contract
 
 **Request** (frontend → Node → agent; same body shape on both hops):
 
@@ -247,7 +345,7 @@ The shapes in §2–3 are written declaratively. The examples below are full JSO
 }
 ```
 
-### 7.2 `create_project` — happy path
+### 9.2 `create_project` — happy path
 
 **Request** (`POST /user/project/add/65f1c4a7c0e4d8f3b2a91234`):
 
@@ -278,7 +376,7 @@ The shapes in §2–3 are written declaratively. The examples below are full JSO
 }
 ```
 
-### 7.3 `create_project` — duplicate name (400)
+### 9.3 `create_project` — duplicate name (400)
 
 **Response:**
 
@@ -286,7 +384,7 @@ The shapes in §2–3 are written declaratively. The examples below are full JSO
 { "ActionType": "ERROR", "message": "Project name already exists for this owner" }
 ```
 
-### 7.4 `list_projects` — happy path
+### 9.4 `list_projects` — happy path
 
 **Two requests** (parallel is fine):
 ```
@@ -323,7 +421,7 @@ GET /user/project/getByCollaborator/65f1c4a7c0e4d8f3b2a91234
 
 Merge by `_id`; the populated `owner` from the collaborator response is preferred.
 
-### 7.5 `get_project` — happy path
+### 9.5 `get_project` — happy path
 
 **Request:** `GET /user/project/get/65a3b1c2d4e5f60718293a4b`
 
@@ -345,7 +443,7 @@ Merge by `_id`; the populated `owner` from the collaborator response is preferre
 }
 ```
 
-### 7.6 `get_project` — not found
+### 9.6 `get_project` — not found
 
 **Response (200):**
 
@@ -355,7 +453,7 @@ Merge by `_id`; the populated `owner` from the collaborator response is preferre
 
 > ⚠️ Note the **200 with `data: null`** — not a 404. The tool must surface this as a successful empty result, not an error.
 
-### 7.7 `/ai/eol` — `run_eol_sysml` happy path
+### 9.7 `/ai/eol` — `run_eol_sysml` happy path
 
 **Request** (`POST /ai/eol`):
 
@@ -373,7 +471,7 @@ Merge by `_id`; the populated `owner` from the collaborator response is preferre
 { "output": "parts: 12\n" }
 ```
 
-### 7.8 `/ai/eol` — Java-side parse error
+### 9.8 `/ai/eol` — Java-side parse error
 
 ```json
 {
@@ -391,7 +489,7 @@ Merge by `_id`; the populated `owner` from the collaborator response is preferre
 
 > Java returns `output === error` when the parse/compile fails before any script runs. Treat `error` truthy as a tool failure regardless of HTTP status. (HTTP is also `200` on parser errors — common Epsilon behaviour.)
 
-### 7.9 `/ai/eol` — Java services down
+### 9.9 `/ai/eol` — Java services down
 
 When `java-services` is not reachable, the Node `/ai/eol` proxy bubbles the error:
 
@@ -401,7 +499,7 @@ When `java-services` is not reachable, the Node `/ai/eol` proxy bubbles the erro
 
 Status code is **500** in this case (the proxy's try/catch returns 500 on transport failure). The agent's `PrincipiaClient` already handles this via `httpx.HTTPError`.
 
-### 7.10 Auth failure (any v1 endpoint)
+### 9.10 Auth failure (any v1 endpoint)
 
 When the JWT is missing, malformed, or expired, the auth middleware returns:
 
@@ -413,12 +511,13 @@ Status code **401**. The agent must propagate this upward unchanged — the pane
 
 ---
 
-## 8. Quick recap for the tool author
+## 10. Quick recap for the tool author
 
-1. Tool `name` + `description` + arg descriptions → §5 (verbatim from Isaac).
-2. Per-request context block → §6 (verbatim format).
-3. Worked JSON to test against → §7.
+1. Per-tool `name` + `description` + endpoint + args → §7 (the complete v1 tool catalogue).
+2. Per-request context block → §8 (verbatim format).
+3. Worked JSON to test against → §9.
 4. Mode-specific system prompt body → [`prompts/`](prompts/) directory.
 5. EOL programming reference appended to non-`default` modes → [`prompts/eol_reference.md`](prompts/eol_reference.md).
+6. Detailed per-domain audits for FMEA + Traceability → [`api/FMEA_API.md`](api/FMEA_API.md), [`api/TRACEABILITY_API.md`](api/TRACEABILITY_API.md).
 
 Everything above is sufficient to build the v1 agent and its mock without consulting Principia source. If a discrepancy is found during implementation, the running backend is authoritative — fix this doc and the contract together.

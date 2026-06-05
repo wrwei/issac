@@ -15,8 +15,10 @@ Node/Express backend:
 - `AIService.js` implements its own agentic loop (call model → if `tool_calls`, execute,
   append results, repeat; `MAX_TOOL_ITERATIONS = 5`).
 - Model provider is **DeepSeek** (`deepseek-chat`) via an OpenAI-compatible client.
-- **27 tools** in OpenAI function-calling format (25 REST/service tools + 2 EOL query tools) in legacy Isaac, executed in a `switch` in `executeTool()`. **v1 narrows the active scope to 5 tools**: `create_project`, `list_projects`, `get_project`, `run_eol_sysml`, `run_eol_gsn`. Everything else (EMF/Ecore metamodel CRUD, EMF instance CRUD, code generation, `create_metamodel`, `list_generated_services`) is **excluded from v1** — the backend surface is unstable and the legacy LLM-facing capability hints around those tools are not worth carrying.
+- **27 tools** in OpenAI function-calling format (25 REST/service tools + 2 EOL query tools) in legacy Isaac, executed in a `switch` in `executeTool()`. **v1 takes a hybrid approach**: direct REST tools (one per endpoint, table-driven via `make_rest_tool`) for **Projects, FMEA, and Traceability** — surfaces that are stable, atomic-per-call, and benefit from typed argument schemas; **EOL only** (one tool each) for **SysML v2 and GSN** — surfaces with 100+ element types where binding per-route would explode the LLM's tool list and where multi-step queries dominate. Net **~43 tools** (well under the 50–100 selection-accuracy boundary).
+- Everything else (EMF/Ecore metamodel CRUD, EMF instance CRUD, code generation, `create_metamodel`, `list_generated_services`) is **excluded from v1** — the backend surface is unstable and the legacy LLM-facing capability hints around those tools are not worth carrying.
 - Tools in legacy Isaac call the **service layer directly** in-process (`ProjectService`, etc.), except the two EOL tools which HTTP-call the Java Epsilon service.
+- **v1 expands beyond legacy parity** with the FMEA and Traceability surfaces — those were not in legacy Isaac. The 43-tool v1 set comes from: 3 Project (in legacy) + 25 FMEA (new) + 13 Traceability (new) + 2 EOL (in legacy).
 - Mode-aware system prompts in `server/core/services/ai/prompts/`
   (`default`, `domainModel`, `requirement`, `stateMachine`, `gsn`) plus `eolReference.js`.
 - Conversation is **stateless**: the frontend stores history in `localStorage` and replays it
@@ -43,7 +45,7 @@ principle — there is a proven layout to follow. (It is currently the *only* se
 
 | # | Decision | Choice |
 |---|----------|--------|
-| 1 | v1 capability scope | **Projects (3) + EOL (2).** v1 = **5 tools**: `create_project`, `list_projects`, `get_project`, `run_eol_sysml`, `run_eol_gsn`. EMF/Ecore (metamodel, instances, codegen), `create_metamodel`, and `list_generated_services` are **excluded** — backend unstable / not worth the LLM-surface footprint |
+| 1 | v1 capability scope | **Hybrid: direct REST for atomic / stable surfaces, EOL for wide / query-heavy surfaces.** Direct REST tools: Projects (3), FMEA Model + Row + Component Profile + Review + Export (25), Traceability (13). EOL tools: `run_eol_sysml`, `run_eol_gsn` (2). **Total = ~43 tools.** EMF/Ecore, `create_metamodel`, `list_generated_services` excluded (backend unstable). Per-endpoint detail: [`API_REFERENCE.md`](API_REFERENCE.md) + [`api/FMEA_API.md`](api/FMEA_API.md) + [`api/TRACEABILITY_API.md`](api/TRACEABILITY_API.md). |
 | 2 | Agent framework | **LangGraph** (graph-based, checkpointed, native streaming-ready) |
 | 3 | Auth model | **JWT passthrough** — agent forwards the user's token; no new identity |
 | 4 | Frontend route | **Proxy through Node** — frontend still calls `/ai/chat`; Node forwards |
@@ -136,9 +138,13 @@ app/
 │   └── prompts/             # default / domain_model / requirement / state_machine / gsn (ported)
 ├── tools/
 │   ├── registry.py          # assembles tool list (+ mode-specific context)
-│   ├── project_tools.py     # create/list/get project   [v1]
-│   ├── eol_tools.py         # run_eol_sysml, run_eol_gsn → Node POST /ai/eol [v1]
-│   └── http.py              # PrincipiaClient: httpx wrapper; injects forwarded JWT
+│   ├── http.py              # PrincipiaClient: httpx wrapper; injects forwarded JWT
+│   ├── factory.py           # make_rest_tool(): builds a @tool from a ToolSpec
+│   ├── specs.py             # TOOL_SPECS: the table-driven REST tools (~40 entries)
+│   ├── project_tools.py     # list_projects 2-call merge helper (rest are in specs.py)
+│   ├── fmea_tools.py        # FMEA-specific hand-written helpers (e.g. cap warnings)
+│   ├── traceability_tools.py # Traceability hand-written helpers
+│   └── eol_tools.py         # run_eol_sysml, run_eol_gsn → Node POST /ai/eol
 └── models/schemas.py        # pydantic: ChatRequest, ChatResponse, ToolResult
 ```
 
@@ -153,7 +159,12 @@ Standard two-node agent loop:
 
 ### 5.2 Tool layer (heart of Approach C)
 Every tool is a `@tool`-decorated function that reaches Principia **only** via `PrincipiaClient`
-(httpx). Examples: `create_project` → `POST {NODE_API_URL}/user/project/add/{userId}`; `run_eol_sysml` →
+(httpx). The ~40 direct-REST tools (Projects + FMEA + Traceability) are generated from
+a **`TOOL_SPECS` table** by `make_rest_tool(spec, client)` — one ToolSpec per endpoint, no
+per-tool boilerplate. The two EOL tools and a small number of multi-call helpers
+(`list_projects` is a 2-call owner+collaborator merge) are hand-written. Examples:
+`create_project` → `POST {NODE_API_URL}/user/project/add/{userId}`; `bulk_create_fmea_rows` →
+`POST {NODE_API_URL}/modelling/fmea/row/bulk-create`; `run_eol_sysml` →
 `POST {NODE_API_URL}/ai/eol`. No tool touches Mongo or Java directly. The JWT is read from
 per-request state/`config` and injected into headers — never an LLM-visible tool argument.
 
@@ -179,10 +190,13 @@ mirrored in both repos.
 - **Response:** `{ message, threadId, toolResults[], usage }`.
 
 ### 6.2 Outbound contract (Principia REST)
-The curated set of endpoints the **5 v1 tools** call: project routes (`/user/project/...`) and
-`POST /ai/eol`. Each documented with method, path, request schema, response schema, and the
-JWT header requirement. EMF/Ecore routes (metamodel CRUD, EMF instances, codegen) and the
-`create_metamodel` route are **excluded from v1** and are not part of the contract.
+The curated set of endpoints the **~43 v1 tools** call:
+- **Projects** (`/user/project/...`) — 3 endpoints; see [`API_REFERENCE.md` §2](API_REFERENCE.md#2-projects).
+- **FMEA / FMECA / FMEDA** (`/modelling/fmea/...`) — 25 endpoints across 5 routers; see [`api/FMEA_API.md`](api/FMEA_API.md).
+- **Traceability** (`/modelling/traceability/...`) — 13 curated endpoints (full router has 23, some are advanced observer ops not in v1); see [`api/TRACEABILITY_API.md`](api/TRACEABILITY_API.md).
+- **EOL** (`POST /ai/eol`) — 1 endpoint; routes to Java by `sysmlModelId` / `gsnModelId`; see [`API_REFERENCE.md` §3](API_REFERENCE.md#3-eol-execution-run_eol_sysml-run_eol_gsn).
+
+Each endpoint is documented with method, path, request schema, response schema, and the JWT header requirement. EMF/Ecore routes (metamodel CRUD, EMF instances, codegen) and the `create_metamodel` route are **excluded from v1** and are not part of the contract.
 
 ### 6.3 Mock Principia backend
 A small FastAPI app shipped **inside `issac`** (`mock-principia/`) implementing the outbound
@@ -267,7 +281,7 @@ issac/                              (github.com/wrwei/issac)
 | E2E (smoke) | Principia | one scripted chat through real Node → real agent → real Java/Mongo before release |
 
 **Acceptance criteria:**
-- All 5 v1 tools (`create_project`, `list_projects`, `get_project`, `run_eol_sysml`, `run_eol_gsn`) callable and behaviourally equivalent to the legacy in-process Isaac for the same subset.
+- All ~43 v1 tools callable against the bundled mock with correct argument schemas and response envelopes. Project + EOL subset behaviourally equivalent to legacy Isaac. FMEA + Traceability are **new** in v1 (no legacy parity reference).
 - Mode-aware prompts select correctly for `default`/`domain-model`/`requirement`/
   `state-machine`/`gsn`.
 - EOL runs via `POST /ai/eol` (agent holds no Java token).
@@ -305,7 +319,7 @@ issac/                              (github.com/wrwei/issac)
   handle two Python services.
 - **Checkpointer store:** confirm the agent reuses the existing MongoDB instance (`MONGODB_URI`)
   vs a dedicated DB/collection for LangGraph checkpoints.
-- **Contract completeness:** verify every one of the 5 v1 tools maps cleanly to an existing Node
+- **Contract completeness:** verify every one of the ~43 v1 tools maps cleanly to an existing Node
   route; any gap becomes a small new Node endpoint (kept on the Principia side).
 - **History vs threadId:** during migration, reconcile the frontend's existing `localStorage`
   history with the new server-side `threadId` model (e.g. seed a thread from replayed history).

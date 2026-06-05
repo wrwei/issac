@@ -1,6 +1,11 @@
-# System Prompts (verbatim ports from Principia)
+# System Prompts (v1 ports — diverged from legacy where v1 scope differs)
 
-These six files hold the **verbatim system-prompt text** the v1 agent uses, ported once-and-for-all from `principia_prototype/server/core/services/ai/prompts/*.js`. They exist so Task 6 of [`IMPLEMENTATION_PLAN.md`](../IMPLEMENTATION_PLAN.md) can be completed without grepping the Principia source.
+These six files hold the **system-prompt text** the v1 agent uses, ported from `principia_prototype/server/core/services/ai/prompts/*.js` with **two scope-driven divergences**:
+
+1. **EMF/Ecore content removed** — the legacy `defaultPrompt.js` and three SysML mode prompts list EClass / EPackage / EReference / code-generation tools that v1 does not bind.
+2. **FMEA + Traceability capabilities added** — v1 expands beyond legacy parity with the FMEA / FMECA / FMEDA + AI Critique + Cross-model Traceability tool surfaces (see [`API_REFERENCE.md` §7](../API_REFERENCE.md#7-complete-v1-tool-catalogue)). The `default` mode prompt describes them comprehensively; the 4 mode prompts mention they're also available alongside the mode-specific EOL focus.
+
+Each prompt doc has a "Divergence from legacy" note at the top explaining its specific edits. They exist so Task 6 of [`IMPLEMENTATION_PLAN.md`](../IMPLEMENTATION_PLAN.md) can be completed without grepping the Principia source.
 
 | File | Source in Principia | Used in mode | EOL appended? |
 |---|---|---|---|

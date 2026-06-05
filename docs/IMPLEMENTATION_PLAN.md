@@ -2,7 +2,10 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build a standalone Python/FastAPI agent service ("Isaac") on LangGraph, develop and test entirely against a vendored mock of Principia, and expose `POST /ai/chat`. **v1 scope = 5 tools:** `create_project`, `get_project` (table-driven, `specs.py`) + `list_projects` (2-call helper, `project_tools.py`) + `run_eol_sysml`, `run_eol_gsn` (`eol_tools.py`). EMF/Ecore tools, `create_metamodel`, and `list_generated_services` are excluded from v1.
+**Goal:** Build a standalone Python/FastAPI agent service ("Isaac") on LangGraph, develop and test entirely against a vendored mock of Principia, and expose `POST /ai/chat`. **v1 scope = ~43 tools (hybrid):**
+- **Direct REST (~40 tools, table-driven via `specs.py`):** Projects (2 in specs + 1 hand-written list_projects) + FMEA Model/Row/ComponentProfile/Review/Export (25) + Traceability (13). The full catalogue with descriptions + endpoints + arg schemas is [`API_REFERENCE.md` §7](API_REFERENCE.md#7-complete-v1-tool-catalogue).
+- **EOL (2 tools, hand-written in `eol_tools.py`):** `run_eol_sysml`, `run_eol_gsn` for SysML and GSN model queries/mutations (the wide element-type surface goes through one tool each instead of per-route).
+- EMF/Ecore tools, `create_metamodel`, and `list_generated_services` are **excluded from v1**.
 
 **Architecture:** FastAPI app → `POST /ai/chat` → a LangGraph two-node agent loop (agent ⇄ tools) compiled with a MongoDB checkpointer. Tools call Principia **only** over HTTP via a `PrincipiaClient` that forwards the user's JWT. A bundled `mock-principia/` FastAPI app implements the outbound contract so the repo builds/tests with no Principia, MongoDB, or Java dependency.
 
@@ -12,7 +15,7 @@
 
 **Spec:** [`docs/DESIGN_SPEC.md`](DESIGN_SPEC.md) (in this repo). **API contract:** [`docs/API_REFERENCE.md`](API_REFERENCE.md) — the audited, authoritative v1 outbound contract (build the tools and the mock against it). Wider-platform references: [`docs/api/`](api/).
 
-**CONTRACT NOTE (read before Task 4):** For v1, [`docs/API_REFERENCE.md`](API_REFERENCE.md) is the contract — it fully specifies the 5 v1 endpoints, so Tasks 1–10 can proceed immediately against it + the bundled mock. A *formal* OpenAPI bundle (`contract/inbound-ai-chat.openapi.yaml`, `outbound-principia.openapi.yaml`, `CONTRACT.md`) is a Principia-team deliverable; when delivered, drop it into `contract/` and reconcile any drift with `API_REFERENCE.md`. It is **not** a blocker for starting.
+**CONTRACT NOTE (read before Task 4):** For v1, [`docs/API_REFERENCE.md`](API_REFERENCE.md) is the contract — it fully specifies all ~43 v1 endpoints + per-tool descriptions (§7) + concrete JSON examples (§9). Tasks 1–10 can proceed immediately against it + the bundled mock. The detailed FMEA and Traceability audits are at [`docs/api/FMEA_API.md`](api/FMEA_API.md) and [`docs/api/TRACEABILITY_API.md`](api/TRACEABILITY_API.md). A *formal* OpenAPI bundle (`contract/inbound-ai-chat.openapi.yaml`, `outbound-principia.openapi.yaml`, `CONTRACT.md`) is a Principia-team deliverable; when delivered, drop it into `contract/` and reconcile any drift. It is **not** a blocker for starting.
 
 > All paths below are relative to the `issac` repo root. All commands run from there.
 
@@ -42,9 +45,10 @@ issac/
 │       ├── __init__.py
 │       ├── http.py              # PrincipiaClient (httpx + JWT injection)
 │       ├── factory.py           # make_rest_tool(): builds a @tool from a ToolSpec
-│       ├── specs.py             # TOOL_SPECS: the 27-tool table (name, endpoint, args)
-│       ├── eol_tools.py         # run_eol_sysml / run_eol_gsn
-│       └── registry.py          # get_tools(mode) -> list[BaseTool]
+│       ├── specs.py             # TOOL_SPECS table: ~40 direct-REST tools (Projects/FMEA/Traceability)
+│       ├── project_tools.py     # list_projects 2-call helper (rest of Projects are in specs.py)
+│       ├── eol_tools.py         # run_eol_sysml / run_eol_gsn (hand-written; multi-shape body)
+│       └── registry.py          # get_tools(client) -> list[BaseTool]
 ├── mock-principia/
 │   ├── main.py                  # FastAPI stub of outbound contract
 │   └── fixtures/data.py
@@ -315,13 +319,17 @@ git add app/tools && git commit -m "feat: PrincipiaClient with JWT passthrough a
 
 ## Task 4: Tool factory + the v1 tool table
 
-> Requires the frozen `contract/` copied in. Tools are **table-driven** (DRY): one `ToolSpec` per tool, one factory that turns a spec into a LangChain `@tool`. The JWT/client is bound per-request (Task 7), not baked into the spec.
+> Requires the frozen `contract/` copied in. Tools are **table-driven** (DRY): one `ToolSpec` per endpoint, one factory that turns a spec into a LangChain `@tool`. The JWT/client is bound per-request (Task 7), not baked into the spec.
 
 **Files:** `app/tools/specs.py`, `app/tools/factory.py`, `app/tools/project_tools.py`, `tests/unit/test_tools.py`
 
-- [ ] **Step 1: Write `app/tools/specs.py`** — the v1 **table-driven REST tools** (2): `create_project`, `get_project`. (`list_projects` needs two calls + merge, so it lives in `project_tools.py` as a hand-written tool — Step 5 below; the 2 EOL tools are in `eol_tools.py`.) Each `ToolSpec` carries: `name`, `description`, `args_schema` (pydantic), `method`, a `path_template` with `{param}` placeholders, and which args are path-params vs body. The agent injects `userId` into path params from per-request state (Task 7/9), not from the LLM.
+- [ ] **Step 1: Write `app/tools/specs.py`** — the v1 **table-driven REST tools** (~40 entries: 2 Projects + 25 FMEA + 13 Traceability). The remaining v1 tools live elsewhere: `list_projects` in `project_tools.py` (2-call merge); `run_eol_sysml` + `run_eol_gsn` in `eol_tools.py` (shared multi-shape body).
 
-> Use the verbatim legacy tool names + descriptions + arg descriptions from [`API_REFERENCE.md` §5](API_REFERENCE.md#5-legacy-tool-descriptions-verbatim-for-parity). The placeholder strings below are for shape only.
+Each `ToolSpec` carries: `name`, `description`, `args_schema` (pydantic), `method`, a `path_template` with `{param}` placeholders, and which args are path-params vs body. The agent injects context-driven path params (`userId`, current `projectId`) from per-request state (Task 7/9), not from the LLM.
+
+**The canonical tool list lives in [`API_REFERENCE.md` §7](API_REFERENCE.md#7-complete-v1-tool-catalogue)** — name + description + endpoint + args for every tool. Build `TOOL_SPECS` from that catalogue exactly (every name, description, and arg description is the LLM-visible string and must match the catalogue).
+
+Pattern (shape demo — full table per the catalogue):
 
 ```python
 from pydantic import BaseModel, Field
@@ -336,6 +344,7 @@ class ToolSpec:
     path_params: list[str] = field(default_factory=list)
     args_model: type[BaseModel] | None = None
 
+# --- Projects (catalogue §7.1) ---
 class CreateProjectArgs(BaseModel):
     userId: str = Field(description="Owner user id (injected from request context)")
     name: str = Field(description="The name of the project to create")
@@ -345,15 +354,47 @@ class GetProjectArgs(BaseModel):
     projectId: str | None = Field(default=None, description="The MongoDB ID of the project")
     projectName: str | None = Field(default=None, description="The name of the project (alternative to projectId)")
 
+# --- FMEA Model (catalogue §7.2) ---
+class CreateFmeaArgs(BaseModel):
+    name: str = Field(description="FMEA name")
+    description: str | None = None
+    analysisKind: str | None = Field(default="FMEA", description="One of FMEA, FMECA, FMEDA")
+    subjectElement: str | None = Field(default=None, description="Optional SysML SElement id to anchor the FMEA to")
+    linkedSysmlModel: str | None = Field(default=None, description="Model wrapper id whose Parts populate the Item picker")
+    ratingScheme: dict | None = Field(default=None, description="{min, max, levelLabels?} — default {min:1, max:10}")
+
+class FmeaIdArg(BaseModel):
+    id: str = Field(description="FMEA model _id")
+
+# ... CreateFmeaRow / BulkCreateFmeaRows / UpsertComponentProfiles / StartFmeaReview / ExportFmea / AddTrace / ... per catalogue §7.3–§7.7
+
 TOOL_SPECS = [
+    # Projects (2; list_projects is in project_tools.py)
     ToolSpec("create_project",
              "Creates a new project with the given name and optional description. Returns the created project with its ID.",
              "POST", "/user/project/add/{userId}", ["userId"], CreateProjectArgs),
     ToolSpec("get_project",
              "Gets detailed information about a specific project by its ID or name.",
              "GET", "/user/project/get/{projectId}", ["projectId"], GetProjectArgs),
+
+    # FMEA Model (8) — copy name + description verbatim from API_REFERENCE.md §7.2
+    ToolSpec("create_fmea", "Creates a new FMEA / FMECA / FMEDA model document. Returns the created model.",
+             "POST", "/modelling/fmea/model/", [], CreateFmeaArgs),
+    ToolSpec("get_fmea", "Gets an FMEA header (no rows).",
+             "GET", "/modelling/fmea/model/{id}", ["id"], FmeaIdArg),
+    ToolSpec("get_fmea_bulk", "Gets an FMEA header AND all its rows (sorted by row order, each row stamped with traceCount). The primary 'load everything' call.",
+             "GET", "/modelling/fmea/model/{id}/bulk", ["id"], FmeaIdArg),
+    # ... 5 more FMEA Model entries
+
+    # FMEA Row (9) — see API_REFERENCE.md §7.3
+    # FMEA Component Profile (3) — see API_REFERENCE.md §7.4
+    # FMEA Review (4) — see API_REFERENCE.md §7.5
+    # FMEA Export (1) — see API_REFERENCE.md §7.6
+    # Traceability (13) — see API_REFERENCE.md §7.7
 ]
 ```
+
+**Authoring discipline:** every entry in `TOOL_SPECS` must have its **`name` + `description` + `args_model` field descriptions copied verbatim** from the catalogue. The catalogue strings are the LLM-visible surface — drift between catalogue and code means the LLM sees different tool semantics than the doc claims. Add a unit test that asserts every catalogue tool name appears in `TOOL_SPECS` (or in `project_tools.py` / `eol_tools.py` for the hand-written ones).
 
 - [ ] **Step 2: Write the failing test**
 
@@ -379,7 +420,7 @@ async def test_create_project_hits_templated_path():
 def test_all_specs_have_unique_names_and_models():
     names = [s.name for s in TOOL_SPECS]
     assert len(names) == len(set(names))
-    assert len(names) == 2  # v1 table-driven REST tools (list_projects + 2 EOL are separate)
+    assert len(names) == 40  # v1 table-driven REST: 2 Projects + 25 FMEA + 13 Traceability
 ```
 
 - [ ] **Step 5 (this task): Write `app/tools/project_tools.py`** — `list_projects` as a hand-written tool that calls BOTH `GET /user/project/getByOwner/{userId}` and `GET /user/project/getByCollaborator/{userId}`, merges and de-dupes by `_id`. (`userId` injected from request context.)
@@ -416,7 +457,7 @@ def make_rest_tool(spec: ToolSpec, client: PrincipiaClient):
 
 ```bash
 git add app/tools/specs.py app/tools/factory.py tests/unit/test_tools.py
-git commit -m "feat: table-driven REST tool factory + v1 tool specs"
+git commit -m "feat: table-driven REST tool factory + ~40 v1 tool specs (Projects+FMEA+Traceability)"
 ```
 
 ---
@@ -569,11 +610,22 @@ from app.tools.http import PrincipiaClient
 def test_registry_includes_v1_tools():
     tools = get_tools(PrincipiaClient("http://node", "Bearer t"))
     names = {t.name for t in tools}
-    assert "create_project" in names and "get_project" in names
-    assert "list_projects" in names
-    assert "run_eol_sysml" in names and "run_eol_gsn" in names
-    assert "create_metamodel" not in names  # not in v1
-    assert len(tools) == 5  # 2 table-driven REST + list_projects + 2 EOL
+    # Projects
+    assert {"create_project", "get_project", "list_projects"}.issubset(names)
+    # FMEA Model + Row + ComponentProfile + Review + Export
+    assert {"create_fmea", "get_fmea_bulk", "list_fmeas",
+            "bulk_create_fmea_rows", "set_fmea_row_order",
+            "upsert_component_profiles",
+            "start_fmea_review", "set_fmea_finding_status",
+            "export_fmea"}.issubset(names)
+    # Traceability
+    assert {"add_trace", "get_digital_thread", "resolve_elements"}.issubset(names)
+    # EOL
+    assert {"run_eol_sysml", "run_eol_gsn"}.issubset(names)
+    # Excluded
+    assert "create_metamodel" not in names
+    # Total: 40 REST (from TOOL_SPECS) + list_projects + 2 EOL = 43
+    assert len(tools) == 43
 ```
 
 - [ ] **Step 2: Run to verify it fails** → FAIL.
@@ -846,7 +898,24 @@ git commit -m "feat: /ai/chat endpoint wiring graph, prompts, tools, checkpointe
 
 **Files:** `mock-principia/main.py`, `mock-principia/fixtures/data.py`, `tests/integration/test_against_mock.py`
 
-- [ ] **Step 1: Write `mock-principia/main.py`** — a FastAPI app implementing the **v1** contract paths with deterministic canned responses: `POST /user/project/add/{userId}` → `{"ActionType":"OK","data":{"_id":"p-mock","name":<body.name>}}`; `GET /user/project/get/{id}`; `GET /user/project/getByOwner/{userId}` + `getByCollaborator/{userId}`; `POST /ai/eol` → `{"output":"mock-eol-output"}`. Echo request id/name back so assertions are meaningful. (`create_metamodel` and all EMF/instance routes are not part of v1 and need not be mocked.)
+- [ ] **Step 1: Write `mock-principia/main.py`** — a FastAPI app implementing **every v1 contract endpoint** (~40 REST + `/ai/eol`) with deterministic canned responses. Each endpoint should:
+  - Match the path + method exactly.
+  - Echo body fields back into the response where meaningful (e.g. `name`, `description`, `rowOrder`) so tests can assert against them.
+  - Return the JSON envelope (`{ActionType:"OK", data: ...}`) with realistic shapes that match `API_REFERENCE.md` §9 examples and the audited shapes in `FMEA_API.md` / `TRACEABILITY_API.md`.
+
+  Minimum coverage:
+  - **Projects (3 paths):** `add/{userId}`, `getByOwner/{userId}`, `getByCollaborator/{userId}`, `get/{id}`, `getByName/{name}`.
+  - **FMEA Model (10 paths):** create + getbyowner + getbycollaborator + `:id` + `:id/bulk` (return header + 3 example rows + traceCount 0) + update + addcollaborator + removecollaborator + delete.
+  - **FMEA Row (9 paths):** create + bulk-create + bulk-update + update + `:id/order` + delete + `:id/traces` + add/remove trace.
+  - **FMEA Component Profile (3 paths):** GET ?projectId=, upsert-batch (also return `{offenders:[]}` on a poisoned payload to exercise the 400 path), delete.
+  - **FMEA Review (4 paths):** start (return a fixture review with 1 finding per check, status `complete`), list, get, PATCH finding status.
+  - **FMEA Export (1 path):** return a tiny valid xlsx blob (just enough for httpx to pick up Content-Type).
+  - **Traceability (13 paths):** all of the routes in `API_REFERENCE.md` §7.7.
+  - **`POST /ai/eol`:** return `{"output":"mock-eol-output"}`.
+
+  Use a fixture file (`mock-principia/fixtures/data.py`) for the canned objects.
+
+  EMF/instance routes are not part of v1 and need not be mocked.
 
 - [ ] **Step 2: Write the integration test** that runs the mock as the `node_api_url` target and exercises a real tool through `PrincipiaClient` (no LLM needed):
 
@@ -920,7 +989,7 @@ git commit -m "build: Dockerfile, start scripts, README for issac"
 
 - [ ] **Step 1: Write `docs/HANDOVER.md`** — architecture diagram, local setup, the full v1 6-tool catalogue (table from [`API_REFERENCE.md` §6](API_REFERENCE.md#6-legacy-tool-descriptions-verbatim-for-parity)), how the mock works, where the boundary is. (The design spec already lives at [`docs/DESIGN_SPEC.md`](DESIGN_SPEC.md) — link to it; do not duplicate.)
 
-- [ ] **Step 2: Write `docs/ACCEPTANCE.md`** — the acceptance checklist from spec §9 (all 5 v1 tools callable: `create_project`, `list_projects`, `get_project`, `run_eol_sysml`, `run_eol_gsn`; EMF tools, `create_metamodel`, and `list_generated_services` are excluded; mode-aware prompts, EOL via `/ai/eol`, JWT never logged, threadId persistence, CI green against mock).
+- [ ] **Step 2: Write `docs/ACCEPTANCE.md`** — the acceptance checklist from spec §9: all ~43 v1 tools callable against the bundled mock with correct argument schemas and response envelopes (Projects/EOL subset behaviourally equivalent to legacy Isaac; FMEA + Traceability are new in v1 with no legacy parity reference); EMF tools, `create_metamodel`, and `list_generated_services` are excluded; mode-aware prompts, EOL via `/ai/eol`, JWT never logged, threadId persistence, CI green against mock.
 
 - [ ] **Step 3: Write `docs/porting-notes.md`** — table mapping each Isaac tool → contract endpoint → behaviour notes (esp. fan-out tools like `update_eclass`).
 
