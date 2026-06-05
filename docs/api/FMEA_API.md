@@ -111,9 +111,11 @@ One row per analysis line: item + function + failure mode + effect + cause + con
 | `rowOrder` | Number | **required**, user-visible position |
 | `itemElement` | ObjectId(SElement) | optional SysML Part/Item anchor |
 | `itemLabel` | String | display label (used by traceability `resolveElements` as `"<itemLabel> — <failureMode>"`) |
-| `function`, `failureMode`, `cause`, `currentControls` | String | core FMEA cells |
+| `function`, `failureMode`, `cause` | String | core FMEA cells |
 | `effect` | String | **derived** when any of the 3-level structured effect fields below are non-empty (joined as `"Local: x \| Higher: y \| End: z"`). Preserved as-is for legacy rows / one-shot legacy imports where the structured fields are empty. Never accept a client-supplied value when structured fields are populated. |
 | `effectLocal`, `effectNextHigher`, `effectEnd` | String | **IEC 60812 §5.6** three-level effects. Local = on the item; Next-higher = on parent assembly; End = on system / mission. Added in Phase 9a (2026-06-05). Recommended for new rows; back-compat path keeps the legacy `effect` field. |
+| `currentControls` | String | **derived** when either of the structured controls fields below are non-empty (joined as `"Prevention: x \| Detection: y"`). Same preserve-on-empty back-compat rule as `effect`. |
+| `preventionControls`, `detectionControls` | String | **AIAG-VDA 2019** controls split. Prevention controls justify the Occurrence rating; detection controls justify the Detection rating. Added in Phase 9b (2026-06-05). Recommended for new rows; back-compat path keeps the legacy `currentControls` field. |
 | `severity`, `occurrence`, `detection` | Number\|null | per-row ratings within the model's `ratingScheme` |
 | `rpn` | Number\|null | **derived** = S × O × D |
 | `recommendedAction`, `responsibility`, `actionTaken` | String | action arc (responsibility is free-text in v1) |
