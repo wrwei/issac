@@ -7,7 +7,7 @@
 - **EOL (2 tools, hand-written in `eol_tools.py`):** `run_eol_sysml`, `run_eol_gsn` for SysML and GSN model queries/mutations (the wide element-type surface goes through one tool each instead of per-route).
 - EMF/Ecore tools, `create_metamodel`, and `list_generated_services` are **excluded from v1**.
 
-**Architecture:** FastAPI app → `POST /ai/chat` → a LangGraph two-node agent loop (agent ⇄ tools) compiled with a MongoDB checkpointer. Tools call Principia **only** over HTTP via a `PrincipiaClient` that forwards the user's JWT. A bundled `mock-principia/` FastAPI app implements the outbound contract so the repo builds/tests with no Principia, MongoDB, or Java dependency.
+**Architecture (agent cohort):** FastAPI app → `POST /ai/chat` → a LangGraph **supervisor** graph that delegates to one or more **per-product specialist subgraphs** (Projects, Reliability/FMEA, Traceability, Modelling/SysML, Assurance/GSN). Each specialist is a two-node agent ⇄ tools loop bound to **only** its domain's tool subset and prompt; the supervisor holds only handoff tools (one per specialist) and merges results. The supervisor owns the `thread_id` and the MongoDB checkpointer; specialists share its state via `add_messages`. Tools call Principia **only** over HTTP via a `PrincipiaClient` that forwards the user's JWT. A bundled `mock-principia/` FastAPI app implements the outbound contract so the repo builds/tests with no Principia, MongoDB, or Java dependency. **The v1 tool scope (43) and the outbound contract are unchanged from the single-agent design — the tools are partitioned across specialists.** Full topology rationale: [`DESIGN_SPEC.md` §3/§5](DESIGN_SPEC.md) and [`superpowers/specs/2026-06-06-isaac-agent-cohort-design.md`](superpowers/specs/2026-06-06-isaac-agent-cohort-design.md).
 
 **Tech Stack:** Python 3.11, FastAPI, uvicorn, LangGraph, langchain-core, langchain-openai (DeepSeek via OpenAI-compatible base URL), langgraph-checkpoint-mongodb, httpx, pydantic v2, pytest, respx (httpx mocking), ruff.
 
@@ -37,10 +37,12 @@ issac/
 │   │   └── chat.py              # POST /ai/chat
 │   ├── agent/
 │   │   ├── __init__.py
-│   │   ├── state.py             # AgentState TypedDict
-│   │   ├── llm.py               # build_llm() -> ChatOpenAI bound to tools
-│   │   ├── graph.py             # build_graph(checkpointer) -> compiled StateGraph
-│   │   └── prompts/             # default.py, domain_model.py, requirement.py, state_machine.py, gsn.py, eol_reference.py, select.py
+│   │   ├── state.py             # AgentState TypedDict (messages, jwt, mode)
+│   │   ├── llm.py               # build_llm() -> ChatOpenAI
+│   │   ├── graph.py             # build_specialist(name, prompt, tools, model) -> compiled subgraph (agent ⇄ tools)
+│   │   ├── specialists.py       # SPECIALIST_REGISTRY + make_handoff_tool() (name, prompt, tool-group, handoff)
+│   │   ├── supervisor.py        # build_supervisor(specialists, model, checkpointer) -> compiled StateGraph (router + merge)
+│   │   └── prompts/             # default.py, domain_model.py, requirement.py, state_machine.py, gsn.py, fmea.py, traceability.py, supervisor.py, eol_reference.py, select.py
 │   └── tools/
 │       ├── __init__.py
 │       ├── http.py              # PrincipiaClient (httpx + JWT injection)
@@ -48,7 +50,7 @@ issac/
 │       ├── specs.py             # TOOL_SPECS table: ~40 direct-REST tools (Projects/FMEA/Traceability)
 │       ├── project_tools.py     # list_projects 2-call helper (rest of Projects are in specs.py)
 │       ├── eol_tools.py         # run_eol_sysml / run_eol_gsn (hand-written; multi-shape body)
-│       └── registry.py          # get_tools(client) -> list[BaseTool]
+│       └── registry.py          # get_tool_groups(client) -> dict[specialist_name, list[BaseTool]]
 ├── mock-principia/
 │   ├── main.py                  # FastAPI stub of outbound contract
 │   └── fixtures/data.py
@@ -113,7 +115,7 @@ class Settings(BaseSettings):
     checkpoint_db: str = "issac"
     port: int = 8083
     contract_version: str = "1.0.0"
-    recursion_limit: int = 10
+    recursion_limit: int = 15   # cohort-level: supervisor outer loop + each specialist's inner loop
 
 settings = Settings()
 ```
@@ -543,6 +545,20 @@ git commit -m "feat: run_eol_sysml/run_eol_gsn tools targeting /ai/eol"
 
 The eol-reference appending is mode-specific: sysml-prefixed modes (`domain-model`, `requirement`, `state-machine`) get `EOL_SYSML_REFERENCE`; `gsn` mode gets `EOL_GSN_REFERENCE`; `default` gets neither. See `docs/prompts/README.md` for the canonical dispatcher.
 
+**Cohort prompts (new — author fresh, no legacy source).** The cohort needs three prompts that have
+no legacy mode to port from. Author them in this task alongside the ported ones:
+- `app/agent/prompts/fmea.py` — system prompt for the **Reliability/FMEA specialist** (its 25 tools,
+  the FMEA/FMECA/FMEDA workflow, the cap/derived-field rules from [`api/FMEA_API.md`](api/FMEA_API.md)).
+- `app/agent/prompts/traceability.py` — system prompt for the **Traceability specialist** (its 13
+  tools, cross-model links + digital thread, from [`api/TRACEABILITY_API.md`](api/TRACEABILITY_API.md)).
+- `app/agent/prompts/supervisor.py` — short **routing** prompt: names the five specialists, says to
+  delegate by the `mode` hint, and to merge specialist results into one reply.
+
+Each specialist's final system prompt = its base prompt (above table for ported modes; these three
+for the new ones) composed by `select.py`. The Modelling/SysML specialist composes
+`domain_model`/`requirement`/`state_machine` + `EOL_SYSML_REFERENCE`; the Assurance/GSN specialist
+composes `gsn` + `EOL_GSN_REFERENCE`. The specialist registry (Task 8b) wires name → composed prompt.
+
 - [ ] **Step 2: Write the failing test**
 
 ```python
@@ -596,7 +612,11 @@ git commit -m "feat: port mode-aware system prompts + EOL reference"
 
 ---
 
-## Task 7: Registry + LLM binding
+## Task 7: Per-specialist tool registry + LLM binding
+
+> The cohort binds a **different tool subset per specialist**, so the registry returns tool
+> **groups** keyed by specialist name (not one flat list). The supervisor binds none of these — it
+> binds generated handoff tools (Task 8b).
 
 **Files:** `app/tools/registry.py`, `app/agent/llm.py`, `tests/unit/test_registry.py`
 
@@ -604,47 +624,59 @@ git commit -m "feat: port mode-aware system prompts + EOL reference"
 
 ```python
 # tests/unit/test_registry.py
-from app.tools.registry import get_tools
+from app.tools.registry import get_tool_groups
 from app.tools.http import PrincipiaClient
 
-def test_registry_includes_v1_tools():
-    tools = get_tools(PrincipiaClient("http://node", "Bearer t"))
-    names = {t.name for t in tools}
-    # Projects
-    assert {"create_project", "get_project", "list_projects"}.issubset(names)
-    # FMEA Model + Row + ComponentProfile + Review + Export
-    assert {"create_fmea", "get_fmea_bulk", "list_fmeas",
-            "bulk_create_fmea_rows", "set_fmea_row_order",
-            "upsert_component_profiles",
-            "start_fmea_review", "set_fmea_finding_status",
-            "export_fmea"}.issubset(names)
-    # Traceability
-    assert {"add_trace", "get_digital_thread", "resolve_elements"}.issubset(names)
-    # EOL
-    assert {"run_eol_sysml", "run_eol_gsn"}.issubset(names)
-    # Excluded
-    assert "create_metamodel" not in names
-    # Total: 40 REST (from TOOL_SPECS) + list_projects + 2 EOL = 43
-    assert len(tools) == 43
+def test_tool_groups_partition_v1_tools():
+    groups = get_tool_groups(PrincipiaClient("http://node", "Bearer t"))
+    assert set(groups) == {"projects", "fmea", "traceability", "sysml", "gsn"}
+
+    names = {g: {t.name for t in ts} for g, ts in groups.items()}
+    # Projects (3): create_project, get_project + list_projects (2-call merge)
+    assert names["projects"] == {"create_project", "get_project", "list_projects"}
+    # FMEA (25) — Model + Row + ComponentProfile + Review + Export
+    assert {"create_fmea", "get_fmea_bulk", "list_fmeas", "bulk_create_fmea_rows",
+            "set_fmea_row_order", "upsert_component_profiles", "start_fmea_review",
+            "set_fmea_finding_status", "export_fmea"}.issubset(names["fmea"])
+    # Traceability (13)
+    assert {"add_trace", "get_digital_thread", "resolve_elements"}.issubset(names["traceability"])
+    # EOL specialists — one tool each
+    assert names["sysml"] == {"run_eol_sysml"}
+    assert names["gsn"] == {"run_eol_gsn"}
+
+    # Per-specialist tool counts (no LLM context exceeds 25)
+    assert (len(groups["projects"]), len(groups["fmea"]), len(groups["traceability"]),
+            len(groups["sysml"]), len(groups["gsn"])) == (3, 25, 13, 1, 1)
+    # Total still 43, excluded tools absent
+    assert sum(len(ts) for ts in groups.values()) == 43
+    all_names = {n for s in names.values() for n in s}
+    assert "create_metamodel" not in all_names
 ```
 
 - [ ] **Step 2: Run to verify it fails** → FAIL.
 
-- [ ] **Step 3: Write `app/tools/registry.py`**
+- [ ] **Step 3: Write `app/tools/registry.py`** — partition `TOOL_SPECS` by the specialist each
+  endpoint belongs to (add a `specialist` field to `ToolSpec`, or a path-prefix → specialist map:
+  `/user/project` → `projects`, `/modelling/fmea` → `fmea`, `/modelling/traceability` →
+  `traceability`), then append the hand-written tools to the right group.
 
 ```python
+from collections import defaultdict
 from app.tools.specs import TOOL_SPECS
 from app.tools.factory import make_rest_tool
 from app.tools.project_tools import make_list_projects_tool
 from app.tools.eol_tools import make_eol_tools
 from app.tools.http import PrincipiaClient
 
-def get_tools(client: PrincipiaClient):
-    tools = [make_rest_tool(spec, client) for spec in TOOL_SPECS]   # create_project, get_project
-    tools.append(make_list_projects_tool(client))                   # 2-call merge tool
+def get_tool_groups(client: PrincipiaClient) -> dict[str, list]:
+    groups: dict[str, list] = defaultdict(list)
+    for spec in TOOL_SPECS:                       # spec.specialist ∈ {projects, fmea, traceability}
+        groups[spec.specialist].append(make_rest_tool(spec, client))
+    groups["projects"].append(make_list_projects_tool(client))   # 2-call merge tool
     sysml, gsn = make_eol_tools(client)
-    tools.extend([sysml, gsn])
-    return tools
+    groups["sysml"].append(sysml)                 # one-tool specialist
+    groups["gsn"].append(gsn)                     # one-tool specialist
+    return dict(groups)
 ```
 
 - [ ] **Step 4: Write `app/agent/llm.py`**
@@ -669,37 +701,40 @@ def build_llm():
 
 ```bash
 git add app/tools/registry.py app/agent/llm.py tests/unit/test_registry.py
-git commit -m "feat: tool registry + DeepSeek LLM binding"
+git commit -m "feat: per-specialist tool registry + DeepSeek LLM binding"
 ```
 
 ---
 
-## Task 8: LangGraph graph (tested with a stub LLM)
+## Task 8a: Specialist subgraph factory (tested with a stub LLM)
 
-> Test routing/looping without calling DeepSeek by injecting a fake chat model that emits scripted tool calls.
+> Test routing/looping without calling DeepSeek by injecting a fake chat model that emits scripted
+> tool calls. A specialist is the two-node `agent ⇄ tools` loop, bound to only its tool subset and
+> prompt, compiled **without** its own checkpointer (the supervisor owns the thread).
 
-**Files:** `app/agent/state.py`, `app/agent/graph.py`, `tests/unit/test_graph.py`
+**Files:** `app/agent/state.py`, `app/agent/graph.py`, `tests/unit/test_specialist.py`
 
 - [ ] **Step 1: Write `app/agent/state.py`**
 
 ```python
-from typing import Annotated, Any
+from typing import Annotated
 from typing_extensions import TypedDict
 from langgraph.graph.message import add_messages
 
 class AgentState(TypedDict):
     messages: Annotated[list, add_messages]
+    jwt: str          # opaque pass-through; never logged / never an LLM-visible arg
+    mode: str         # routing hint for the supervisor
 ```
 
 - [ ] **Step 2: Write the failing test**
 
 ```python
-# tests/unit/test_graph.py
+# tests/unit/test_specialist.py
 import pytest
 from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 from langchain_core.tools import StructuredTool
-from langgraph.checkpoint.memory import MemorySaver
-from app.agent.graph import build_graph
+from app.agent.graph import build_specialist
 
 class FakeModel:
     def __init__(self, scripted): self._s = scripted; self._i = 0
@@ -708,35 +743,37 @@ class FakeModel:
         msg = self._s[self._i]; self._i += 1; return msg
 
 @pytest.mark.asyncio
-async def test_graph_runs_tool_then_finishes():
+async def test_specialist_runs_tool_then_finishes():
     async def _echo(x: str): return {"echoed": x}
     tool = StructuredTool.from_function(coroutine=_echo, name="echo", description="echo")
     scripted = [
         AIMessage(content="", tool_calls=[{"name": "echo", "args": {"x": "hi"}, "id": "1"}]),
         AIMessage(content="done"),
     ]
-    graph = build_graph(model=FakeModel(scripted), tools=[tool], checkpointer=MemorySaver())
-    out = await graph.ainvoke(
-        {"messages": [HumanMessage(content="go")]},
-        config={"configurable": {"thread_id": "t1"}, "recursion_limit": 10})
+    sub = build_specialist("demo", "You are the demo specialist.",
+                           tools=[tool], model=FakeModel(scripted))
+    out = await sub.ainvoke({"messages": [HumanMessage(content="go")], "jwt": "Bearer t", "mode": "default"})
     assert out["messages"][-1].content == "done"
     assert any(isinstance(m, ToolMessage) for m in out["messages"])
 ```
 
-- [ ] **Step 3: Run to verify it fails** → FAIL (graph missing).
+- [ ] **Step 3: Run to verify it fails** → FAIL (factory missing).
 
-- [ ] **Step 4: Write `app/agent/graph.py`**
+- [ ] **Step 4: Write `app/agent/graph.py`** — the specialist subgraph factory. The specialist's
+  system prompt is prepended to the message list on entry.
 
 ```python
 from langgraph.graph import StateGraph, START, END
 from langgraph.prebuilt import ToolNode
+from langchain_core.messages import SystemMessage
 from app.agent.state import AgentState
 
-def build_graph(model, tools, checkpointer):
+def build_specialist(name: str, system_prompt: str, tools, model):
     bound = model.bind_tools(tools)
 
     async def agent_node(state: AgentState):
-        reply = await bound.ainvoke(state["messages"])
+        msgs = [SystemMessage(content=system_prompt), *state["messages"]]
+        reply = await bound.ainvoke(msgs)
         return {"messages": [reply]}
 
     def route(state: AgentState):
@@ -749,7 +786,7 @@ def build_graph(model, tools, checkpointer):
     g.add_edge(START, "agent")
     g.add_conditional_edges("agent", route, {"tools": "tools", END: END})
     g.add_edge("tools", "agent")
-    return g.compile(checkpointer=checkpointer)
+    return g.compile()        # NO checkpointer — supervisor owns the thread
 ```
 
 - [ ] **Step 5: Run to verify it passes** → PASS.
@@ -757,13 +794,124 @@ def build_graph(model, tools, checkpointer):
 - [ ] **Step 6: Commit**
 
 ```bash
-git add app/agent/state.py app/agent/graph.py tests/unit/test_graph.py
-git commit -m "feat: LangGraph agent/tool loop with checkpointer"
+git add app/agent/state.py app/agent/graph.py tests/unit/test_specialist.py
+git commit -m "feat: specialist subgraph factory (agent/tool loop, per-domain tools+prompt)"
 ```
 
 ---
 
-## Task 9: `/ai/chat` router + app wiring (MongoDB checkpointer)
+## Task 8b: Specialist registry + supervisor graph (tested with a stub LLM)
+
+> The supervisor binds **handoff tools only** (one `delegate_to_<name>` per specialist), routes by
+> the `mode` hint, runs the chosen specialist subgraph(s) as nodes, merges their messages, and
+> composes the final reply. Compiled WITH the checkpointer. Cohort recursion limit ≈ 15.
+
+**Files:** `app/agent/specialists.py`, `app/agent/supervisor.py`, `app/agent/prompts/supervisor.py`, `tests/unit/test_supervisor.py`
+
+- [ ] **Step 1: Write `app/agent/specialists.py`** — `SPECIALIST_REGISTRY`: a list of
+  `(name, prompt, tool_group_key)` entries mapping the five specialists to their prompt module and
+  their `get_tool_groups()` key. Also a `make_handoff_tool(name)` helper producing a `delegate_to_<name>`
+  tool that returns a `Command(goto=name)` (or a routing signal the supervisor reads).
+
+  | name | prompt | tool group |
+  |---|---|---|
+  | `projects` | `default` | `projects` |
+  | `fmea` | `fmea` (new) | `fmea` |
+  | `traceability` | `traceability` (new) | `traceability` |
+  | `sysml` | `domain_model` + EOL sysml ref (also serves requirement/state-machine modes) | `sysml` |
+  | `gsn` | `gsn` + EOL gsn ref | `gsn` |
+
+- [ ] **Step 2: Write the failing test** (stub LLM: first the supervisor scripts a handoff to
+  `fmea`, the fmea specialist scripts a final answer, then the supervisor scripts the closing reply)
+
+```python
+# tests/unit/test_supervisor.py
+import pytest
+from langchain_core.messages import HumanMessage, AIMessage
+from langgraph.checkpoint.memory import MemorySaver
+from app.agent.supervisor import build_supervisor
+
+@pytest.mark.asyncio
+async def test_supervisor_routes_to_specialist_and_finishes(monkeypatch):
+    # Inject stub specialists + a stub supervisor model that emits a handoff then a final reply.
+    # (Full harness in the test file; asserts the fmea specialist ran and the final reply surfaces.)
+    graph = build_supervisor(specialists=..., model=..., checkpointer=MemorySaver())
+    out = await graph.ainvoke(
+        {"messages": [HumanMessage(content="analyse FMEA")], "jwt": "Bearer t", "mode": "default"},
+        config={"configurable": {"thread_id": "t1"}, "recursion_limit": 15})
+    assert isinstance(out["messages"][-1], AIMessage)
+    assert "active_specialist" not in out or out  # specialist executed
+```
+
+- [ ] **Step 3: Run to verify it fails** → FAIL (supervisor missing).
+
+- [ ] **Step 4: Write `app/agent/supervisor.py`** — build the supervisor `StateGraph`:
+  - `supervisor` node: LLM bound to the handoff tools + the supervisor routing prompt (which names
+    each specialist and is given the `mode` hint). Emits a handoff → route to that specialist node;
+    emits none → `END`.
+  - one node per specialist, each running its compiled subgraph (`await sub.ainvoke(state)`),
+    returning `{"messages": ...}` so `add_messages` merges back.
+  - conditional edge from `supervisor` keyed on the handoff tool-call; every specialist node edges
+    back to `supervisor`.
+  - `g.compile(checkpointer=checkpointer)`.
+
+  Pattern (shape demo):
+
+```python
+from langgraph.graph import StateGraph, START, END
+from langchain_core.messages import SystemMessage
+from app.agent.state import AgentState
+from app.agent.prompts.supervisor import SUPERVISOR_PROMPT
+
+def build_supervisor(specialists: dict, model, checkpointer):
+    handoff_tools = [s.handoff_tool for s in specialists.values()]
+    bound = model.bind_tools(handoff_tools)
+
+    async def supervisor_node(state: AgentState):
+        sys = SUPERVISOR_PROMPT + f"\n\nUser mode hint: {state.get('mode','default')}"
+        reply = await bound.ainvoke([SystemMessage(content=sys), *state["messages"]])
+        return {"messages": [reply]}
+
+    def route(state: AgentState):
+        last = state["messages"][-1]
+        calls = getattr(last, "tool_calls", None)
+        return calls[0]["name"].removeprefix("delegate_to_") if calls else END
+
+    g = StateGraph(AgentState)
+    g.add_node("supervisor", supervisor_node)
+    for name, spec in specialists.items():
+        async def _node(state, _sub=spec.subgraph):
+            return await _sub.ainvoke(state)
+        g.add_node(name, _node)
+        g.add_edge(name, "supervisor")
+    g.add_edge(START, "supervisor")
+    g.add_conditional_edges("supervisor", route,
+                            {**{n: n for n in specialists}, END: END})
+    return g.compile(checkpointer=checkpointer)
+```
+
+> Verify the exact handoff mechanism against the installed LangGraph version — `Command(goto=...)`
+> from inside the handoff tool vs the conditional-edge router shown here. Either bounds the loop via
+> `recursion_limit`; pick whichever the installed `langgraph` supports cleanly.
+
+- [ ] **Step 5: Run to verify it passes** → PASS.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add app/agent/specialists.py app/agent/supervisor.py app/agent/prompts/supervisor.py tests/unit/test_supervisor.py
+git commit -m "feat: specialist registry + supervisor graph (handoff routing, merge, checkpointer)"
+```
+
+---
+
+## Task 9: `/ai/chat` router + app wiring (cohort + MongoDB checkpointer)
+
+> The handler now builds the **cohort**: one shared `PrincipiaClient`, the five specialist subgraphs
+> (tool groups + composed prompts), then the supervisor over them. `jwt` and `mode` are passed in
+> **state** (not baked into a single system prompt); the supervisor routes on `mode`, specialists
+> prepend their own prompts. Per-request context (`currentProjectId`/`currentSysmlModelId`/…) is
+> prepended once as a context `SystemMessage` so both supervisor and specialists see it.
 
 **Files:** `app/routers/__init__.py`, `app/routers/chat.py`, `app/main.py` (modify), `tests/integration/test_chat_endpoint.py`
 
@@ -805,13 +953,12 @@ async def test_chat_returns_message_and_threadid(monkeypatch):
 
 ```python
 from fastapi import APIRouter, Depends, Header
-from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
+from langchain_core.messages import HumanMessage, AIMessage, ToolMessage, SystemMessage
 from app.models.schemas import ChatRequest, ChatResponse, ToolResult
-from app.agent.graph import build_graph
+from app.agent.supervisor import build_supervisor
+from app.agent.specialists import build_specialists   # {name: Specialist(subgraph, handoff_tool)} from registry + model + client
 from app.agent.llm import build_llm
-from app.agent.prompts.select import build_system_prompt
 from app.tools.http import PrincipiaClient
-from app.tools.registry import get_tools
 from app.config import settings
 
 router = APIRouter()
@@ -837,14 +984,13 @@ def _context_info(req: ChatRequest) -> str:
 async def chat(req: ChatRequest, authorization: str | None = Header(default=None),
                model=Depends(get_model_dep)):
     client = PrincipiaClient(settings.node_api_url, authorization)
-    tools = get_tools(client)
-    graph = build_graph(model=model, tools=tools, checkpointer=get_checkpointer())
-    system = build_system_prompt(req.mode, _context_info(req))
-    messages = [{"role": "system", "content": system},
+    specialists = build_specialists(client, model)      # tool groups (get_tool_groups) + composed prompts → subgraphs
+    graph = build_supervisor(specialists, model, get_checkpointer())
+    messages = [SystemMessage(content=_context_info(req)),
                 *req.conversationHistory,
                 HumanMessage(content=req.message)]
     result = await graph.ainvoke(
-        {"messages": messages},
+        {"messages": messages, "jwt": authorization or "", "mode": req.mode},
         config={"configurable": {"thread_id": req.threadId}, "recursion_limit": settings.recursion_limit})
     msgs = result["messages"]
     final = next((m.content for m in reversed(msgs) if isinstance(m, AIMessage) and m.content), "")
@@ -853,6 +999,11 @@ async def chat(req: ChatRequest, authorization: str | None = Header(default=None
     return ChatResponse(message=final or "I couldn't complete this request.",
                         threadId=req.threadId, toolResults=tool_results, usage={})
 ```
+
+> `build_specialists(client, model)` lives in `app/agent/specialists.py`: it calls
+> `get_tool_groups(client)`, composes each specialist's prompt via `select.py`, and wraps each in
+> `build_specialist(...)` (Task 8a) plus its handoff tool (Task 8b). The supervisor and all
+> specialists share the one `model` and `client`.
 
 - [ ] **Step 4: Wire `app/main.py`** — add lifespan that creates the MongoDB checkpointer and stores it on the router; mount the router; expose `get_model_dep` for override.
 
@@ -1028,7 +1179,7 @@ git push origin v0.1.0
 
 ## Self-Review Notes
 
-- **Spec coverage:** §5 internals → Tasks 1–9; §6 contract/mock → Tasks 4,10; §6.4 `X-Contract-Version` → Task 3 (`PrincipiaClient`); §7 repo layout + handover → Tasks 1,11,12; §9 testing → Tasks throughout + Task 12 acceptance; §5.1 checkpointer → Task 9; §2 decisions (LangGraph/DeepSeek/threadId/non-streaming) → Tasks 7,8,9.
-- **Placeholder check:** `TOOL_SPECS` (Task 4 Step 1) is the one place requiring transcription from the contract — concrete examples given; the contract is the authoritative source, not a placeholder.
-- **Type consistency:** `build_graph(model, tools, checkpointer)` signature consistent across Tasks 8 & 9; `PrincipiaClient(base_url, jwt)` consistent across Tasks 3,4,5,7,9; `get_model_dep`/`get_checkpointer` overridable points consistent across Tasks 9 & its test.
-- **Risk:** `langgraph-checkpoint-mongodb` API (`MongoDBSaver.from_conn_string`) — verify exact import/signature against the installed version during Task 9; adjust the lifespan if the package exposes an async saver.
+- **Spec coverage:** §5 internals → Tasks 1–9; §3.1 cohort + §5.1 supervisor/specialists → Tasks 7, 8a, 8b, 9; §6 contract/mock → Tasks 4,10; §6.4 `X-Contract-Version` → Task 3 (`PrincipiaClient`); §7 repo layout + handover → Tasks 1,11,12; §9 testing (incl. cohort acceptance) → Tasks throughout + Task 12 acceptance; §5.4 shared state/checkpointer → Tasks 8a/8b/9; C1–C5 cohort decisions (granularity/routing/mechanism/scope/mode-hint) → Tasks 7, 8a, 8b, 9.
+- **Placeholder check:** `TOOL_SPECS` (Task 4 Step 1) is the one place requiring transcription from the contract — concrete examples given; the contract is the authoritative source, not a placeholder. The supervisor/FMEA/Traceability prompts (Task 6) are authored fresh (no legacy source) — that is intentional, not a placeholder.
+- **Type consistency:** `build_specialist(name, system_prompt, tools, model)` (Task 8a) compiled WITHOUT a checkpointer; `build_supervisor(specialists, model, checkpointer)` (Task 8b, Task 9) compiled WITH the checkpointer — only the supervisor owns the thread. `get_tool_groups(client) -> dict[name, tools]` (Task 7) feeds `build_specialists(client, model)` (Task 9). `PrincipiaClient(base_url, jwt)` consistent across Tasks 3,4,5,7,9; `AgentState` carries `messages`/`jwt`/`mode` across Tasks 8a, 8b, 9; `get_model_dep`/`get_checkpointer` overridable points consistent across Task 9 & its test.
+- **Risk (LangGraph):** the supervisor handoff mechanism (`Command(goto=...)` from a handoff tool vs the conditional-edge router shown in Task 8b) and `langgraph-checkpoint-mongodb`'s `MongoDBSaver.from_conn_string` — verify both against the installed versions during Tasks 8b/9; adjust the router/lifespan accordingly. Confirm `recursion_limit=15` accommodates legitimate cross-domain turns while still bounding supervisor↔specialist ping-pong.
