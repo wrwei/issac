@@ -7,10 +7,9 @@ Top-level StateGraph that orchestrates the cohort:
 """
 
 from langgraph.graph import StateGraph, START, END
-from langchain_core.messages import SystemMessage, AIMessage
+from langchain_core.messages import SystemMessage
 from app.agent.state import AgentState
 from app.agent.prompts.supervisor import SUPERVISOR_PROMPT
-from app.config import settings
 
 
 def build_supervisor(specialists: dict, model, checkpointer):
